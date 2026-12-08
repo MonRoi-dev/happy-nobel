@@ -2,10 +2,10 @@ import https from 'node:https';
 import { conversations } from '@grammyjs/conversations';
 import { and, gte, notInArray } from 'drizzle-orm';
 import { Bot, InlineKeyboard, type Context } from 'grammy';
-import type { AppDatabase } from '../../db/index.ts';
+import { getExtendedUserProfile, type AppDatabase } from '../../db/index.ts';
 import { applicationRecords, searchFilters, userProfiles, type ApplicationRecord, type NegotiationMessageRecord, type SearchFilter, type UserProfile } from '../../db/schema.ts';
 import { createLogger, formatErrorDetails } from '../../utils/logger.ts';
-import type { IConfigStore, SafeResult } from '../config-store/index.ts';
+import { extractHhResumeId, type IConfigStore, type SafeResult } from '../config-store/index.ts';
 import type {
   CaptchaChallengeSnapshot,
   IHhBrowserCaptchaService,
@@ -322,6 +322,14 @@ export class TelegramBotService implements ITelegramBotService {
     const skipForeign = this.configStore.isSkipForeignVacanciesEnabled?.().data ?? true;
     const hrQueueCount = countManualQueueRecords(this.db, 'hr');
     const formQueueCount = countManualQueueRecords(this.db, 'form');
+    const resumeId =
+      extractHhResumeId(this.configStore.get('HH_RESUME_ID').data) ??
+      extractHhResumeId(getExtendedUserProfile(this.db)?.hhResumeId);
+    const filterLabel = resumeId
+      ? `search/vacancy?resume=${escapeHtml(resumeId)}${filter?.excludedWords ? ` (искл.: ${escapeHtml(filter.excludedWords)})` : ''}`
+      : filter
+        ? escapeHtml(filter.queryText)
+        : 'Не настроен';
 
     return [
       '🤖 <b>Панель управления HH.ru Auto-Responder</b>',
@@ -337,8 +345,8 @@ export class TelegramBotService implements ITelegramBotService {
       `<b>Автоподнятие резюме:</b> ${autoBump ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`,
       `<b>Автоответы на анкеты:</b> ${answerQ ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`,
       `<b>Пропуск вакансий за рубежом:</b> ${skipForeign ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`,
-      `<b>Резюме:</b> ${profile ? escapeHtml(profile.hhResumeTitle) : 'Не загружено'}`,
-      `<b>Поисковый фильтр:</b> ${filter ? escapeHtml(filter.queryText) : 'Не настроен'}`,
+      `<b>Резюме:</b> ${profile ? escapeHtml(profile.hhResumeTitle) : 'Не загружено'}${resumeId ? ` (<code>${escapeHtml(resumeId)}</code>)` : ''}`,
+      `<b>Поисковый фильтр:</b> ${filterLabel}`,
     ].join('\n');
   }
 
@@ -531,8 +539,9 @@ export class TelegramBotService implements ITelegramBotService {
         return;
       }
       if (res.data) {
+        const idSuffix = res.data.hhResumeId ? `\nID резюме: <code>${escapeHtml(res.data.hhResumeId)}</code>` : '';
         await ctx.reply(
-          `✅ Вход подтвержден! Сессия HH.ru активна.\nСчитано резюме: <b>${escapeHtml(res.data.hhResumeTitle)}</b>`,
+          `✅ Вход подтвержден! Сессия HH.ru активна.\nСчитано резюме: <b>${escapeHtml(res.data.hhResumeTitle)}</b>${idSuffix}`,
           { parse_mode: 'HTML' }
         );
       } else {
@@ -772,8 +781,9 @@ export class TelegramBotService implements ITelegramBotService {
     if (loginResult.error || !loginResult.data) {
       await ctx.reply(`❌ Статус входа в HH.ru: ${loginResult.error ?? 'не удалось завершить авторизацию'}`);
     } else {
+      const idSuffix = loginResult.data.hhResumeId ? `\nID резюме: <code>${escapeHtml(loginResult.data.hhResumeId)}</code>` : '';
       await ctx.reply(
-        `✅ Вход выполнен успешно!\nСчитано резюме: <b>${escapeHtml(loginResult.data.hhResumeTitle)}</b>`,
+        `✅ Вход выполнен успешно!\nСчитано резюме: <b>${escapeHtml(loginResult.data.hhResumeTitle)}</b>${idSuffix}`,
         { parse_mode: 'HTML' }
       );
     }

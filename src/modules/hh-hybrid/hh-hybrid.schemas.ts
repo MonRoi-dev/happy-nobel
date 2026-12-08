@@ -1,4 +1,7 @@
 import { z } from 'zod';
+import { extractHhResumeId } from '../config-store/index.ts';
+
+export { extractHhResumeId };
 
 export const HhSalarySchema = z
   .object({
@@ -76,15 +79,21 @@ export const HhVacancyFullResponseSchema = z.object({
 
 export type HhVacancyFullResponse = z.infer<typeof HhVacancyFullResponseSchema>;
 
-export const VacancySearchQuerySchema = z.object({
-  queryText: z.string().trim().min(1),
-  excludedWords: z.string().trim().optional().nullable(),
-  areaId: z.string().trim().optional().nullable(),
-  schedule: z.string().trim().optional().nullable(),
-  salaryFrom: z.number().int().positive().optional().nullable(),
-  page: z.number().int().min(0).max(19).default(0),
-  perPage: z.number().int().min(1).max(100).default(20),
-});
+export const VacancySearchQuerySchema = z
+  .object({
+    resumeId: z.string().trim().min(1).optional().nullable(),
+    queryText: z.string().trim().optional().nullable(),
+    excludedWords: z.string().trim().optional().nullable(),
+    areaId: z.string().trim().optional().nullable(),
+    schedule: z.string().trim().optional().nullable(),
+    salaryFrom: z.number().int().positive().optional().nullable(),
+    page: z.number().int().min(0).max(19).default(0),
+    perPage: z.number().int().min(1).max(100).default(20),
+  })
+  .refine(
+    (q) => Boolean(extractHhResumeId(q.resumeId)) || Boolean(q.queryText && q.queryText.length > 0),
+    { message: 'Either resumeId or queryText must be provided' }
+  );
 
 export type VacancySearchQuery = z.input<typeof VacancySearchQuerySchema>;
 
@@ -185,7 +194,17 @@ export function buildHhSearchVacanciesUrl(
   const base = webBaseUrl.endsWith('/') ? webBaseUrl.slice(0, -1) : webBaseUrl;
   const url = new URL(`${base}/search/vacancy`);
 
-  url.searchParams.set('text', query.queryText);
+  const cleanResumeId = extractHhResumeId(query.resumeId);
+  if (cleanResumeId) {
+    url.searchParams.set('resume', cleanResumeId);
+    url.searchParams.set('page', String(query.page));
+    url.searchParams.set('items_on_page', String(query.perPage));
+    return url.toString();
+  }
+
+  if (query.queryText) {
+    url.searchParams.set('text', query.queryText);
+  }
   url.searchParams.set('page', String(query.page));
   url.searchParams.set('items_on_page', String(query.perPage));
 

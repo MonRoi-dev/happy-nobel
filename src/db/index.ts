@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS "user_profile" (
   "hhResumeTitle" TEXT NOT NULL,
   "resumeRawText" TEXT NOT NULL,
   "customPromptRules" TEXT,
+  "hhResumeId" TEXT,
   "resumePdfPath" TEXT,
   "resumeTelegramFileId" TEXT,
   "applicantName" TEXT,
@@ -121,6 +122,7 @@ export function ensureUserProfileColumns(sqlite: DatabaseSync): void {
   );
 
   const requiredTextColumns = [
+    'hhResumeId',
     'resumePdfPath',
     'resumeTelegramFileId',
     'applicantName',
@@ -146,6 +148,7 @@ export function getExtendedUserProfile(db: AppDatabase): ExtendedUserProfile | n
     }
     return {
       ...basic,
+      hhResumeId: null,
       resumePdfPath: null,
       resumeTelegramFileId: null,
       applicantName: null,

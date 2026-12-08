@@ -1,9 +1,9 @@
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
-import type { AppDatabase } from '../../db/index.ts';
-import { applicationRecords, userProfiles, type ApplicationRecord } from '../../db/schema.ts';
+import { getExtendedUserProfile, type AppDatabase } from '../../db/index.ts';
+import { applicationRecords, userProfiles, userProfilesExtended, type ApplicationRecord } from '../../db/schema.ts';
 import { createLogger } from '../../utils/logger.ts';
-import type { IConfigStore, SafeResult } from '../config-store/index.ts';
+import { extractHhResumeId, type IConfigStore, type SafeResult } from '../config-store/index.ts';
 import type { EmployerQuestionAnswer, EmployerQuestionItem } from '../llm/index.ts';
 import { agentLogger } from '../logger/index.ts';
 import type { IVacancyApplyFsm } from './hh-apply-fsm.ts';
@@ -19,11 +19,12 @@ import {
 const logger = createLogger('HhHybrid');
 
 export {
-  buildHhSearchVacanciesUrl, formatSalaryText, isBrowserClosedError, normalizeScrapedNegotiationStatus, stripHtmlTags, type ValidatedVacancySearchQuery,
+  buildHhSearchVacanciesUrl, extractHhResumeId, formatSalaryText, isBrowserClosedError, normalizeScrapedNegotiationStatus, stripHtmlTags, type ValidatedVacancySearchQuery,
 };
 
 import {
   DefaultPlaywrightBrowserDriver,
+  scrapeResumeFromResumesPage,
   TRACKER_DOMAINS,
   isTrackerUrl,
   type PlaywrightBrowserDriver,
@@ -33,6 +34,7 @@ import {
 
 export {
   DefaultPlaywrightBrowserDriver,
+  scrapeResumeFromResumesPage,
   TRACKER_DOMAINS,
   isTrackerUrl,
   type PlaywrightBrowserDriver,
@@ -59,9 +61,9 @@ export interface SyncNegotiationsSummary {
 }
 
 export interface IHhHybridService {
-  loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
-  confirmLogin?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
-  checkAuthStatus?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>>;
+  confirmLogin?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>>;
+  checkAuthStatus?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>>;
   searchVacancies(query: VacancySearchQuery): Promise<SafeResult<HhVacancySearchResponse>>;
   getVacancyDetails(vacancyId: string): Promise<SafeResult<ScrapedVacancyDetailsResult>>;
   applyToVacancy(input: ApplyToVacancyInput): Promise<SafeResult<boolean>>;
@@ -110,7 +112,7 @@ export class HhHybridService implements IHhHybridService {
     }
   }
 
-  public async loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+  public async loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>> {
     if (this.isInteractiveLoginActive) {
       return { data: null, error: 'Окно входа в HH.ru уже открыто. Завершите авторизацию в браузере.' };
     }
@@ -125,7 +127,7 @@ export class HhHybridService implements IHhHybridService {
         }
 
         this.configStore.set('HH_IS_LOGGED_IN', 'true');
-        this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
+        this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText, result.data.hhResumeId);
         return { data: result.data, error: null };
       });
     } finally {
@@ -133,7 +135,7 @@ export class HhHybridService implements IHhHybridService {
     }
   }
 
-  public async confirmLogin(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+  public async confirmLogin(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>> {
     if (this.isInteractiveLoginActive) {
       this.browserDriver.notifyLoginConfirmed?.();
       return { data: null, error: 'CHECKING_IN_PROGRESS' };
@@ -141,7 +143,7 @@ export class HhHybridService implements IHhHybridService {
     return this.checkAuthStatus();
   }
 
-  public async checkAuthStatus(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+  public async checkAuthStatus(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>> {
     return this.runWithBrowserLock(async () => {
       const driver = this.browserDriver;
       const verifyFn = driver.verifySessionAndScrapeResume
@@ -159,12 +161,17 @@ export class HhHybridService implements IHhHybridService {
       }
 
       this.configStore.set('HH_IS_LOGGED_IN', 'true');
-      this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
+      this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText, result.data.hhResumeId);
       return { data: result.data, error: null };
     });
   }
 
-  private saveUserProfile(hhResumeTitle: string, resumeRawText: string): void {
+  private saveUserProfile(hhResumeTitle: string, resumeRawText: string, hhResumeId?: string | null): void {
+    const cleanResumeId = extractHhResumeId(hhResumeId);
+    if (cleanResumeId) {
+      this.configStore.set('HH_RESUME_ID', cleanResumeId);
+    }
+
     const existingProfile = this.db.select().from(userProfiles).limit(1).get();
     if (existingProfile) {
       this.db
@@ -175,6 +182,15 @@ export class HhHybridService implements IHhHybridService {
         })
         .where(eq(userProfiles.id, existingProfile.id))
         .run();
+      if (cleanResumeId) {
+        try {
+          this.db
+            .update(userProfilesExtended)
+            .set({ hhResumeId: cleanResumeId })
+            .where(eq(userProfilesExtended.id, existingProfile.id))
+            .run();
+        } catch {}
+      }
     } else {
       this.db
         .insert(userProfiles)
@@ -184,11 +200,31 @@ export class HhHybridService implements IHhHybridService {
           customPromptRules: null,
         })
         .run();
+      if (cleanResumeId) {
+        try {
+          const inserted = this.db.select().from(userProfiles).limit(1).get();
+          if (inserted) {
+            this.db
+              .update(userProfilesExtended)
+              .set({ hhResumeId: cleanResumeId })
+              .where(eq(userProfilesExtended.id, inserted.id))
+              .run();
+          }
+        } catch {}
+      }
     }
   }
 
   public async searchVacancies(query: VacancySearchQuery): Promise<SafeResult<HhVacancySearchResponse>> {
-    const parsedQuery = VacancySearchQuerySchema.safeParse(query);
+    const resolvedResumeId =
+      extractHhResumeId(query.resumeId) ??
+      extractHhResumeId(this.configStore.get('HH_RESUME_ID').data) ??
+      extractHhResumeId(getExtendedUserProfile(this.db)?.hhResumeId);
+
+    const parsedQuery = VacancySearchQuerySchema.safeParse({
+      ...query,
+      ...(resolvedResumeId ? { resumeId: resolvedResumeId } : {}),
+    });
     if (!parsedQuery.success) {
       return { data: null, error: parsedQuery.error.issues[0]?.message ?? 'Invalid vacancy search parameters' };
     }

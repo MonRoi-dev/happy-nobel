@@ -5,6 +5,7 @@ export {
   ConfigStoreService,
   DailyLimitSchema,
   DEFAULT_APP_SETTINGS,
+  extractHhResumeId,
   GamingModeSchema,
   GpuLoadThresholdSchema,
   MinMatchScoreSchema,

@@ -1,7 +1,7 @@
 import { createHash, randomInt } from 'node:crypto';
 import { Cron } from 'croner';
-import { eq, inArray } from 'drizzle-orm';
-import type { AppDatabase } from '../../db/index.ts';
+import { eq } from 'drizzle-orm';
+import { getExtendedUserProfile, type AppDatabase } from '../../db/index.ts';
 import {
   applicationRecords, searchFilters, userProfiles,
   type ApplicationRecord, type SearchFilter, type UserProfile,
@@ -9,7 +9,7 @@ import {
 import { calculateJitterDelayMs } from '../../utils/jitter.util.ts';
 import { CircuitBreaker } from '../../utils/circuit-breaker.util.ts';
 import { createLogger } from '../../utils/logger.ts';
-import type { IConfigStore, SafeResult } from '../config-store/index.ts';
+import { extractHhResumeId, type IConfigStore, type SafeResult } from '../config-store/index.ts';
 import type {
   HhVacancyShortItem, IHhBrowserCaptchaService,
   IHhHybridService, IHhMessagingService,
@@ -203,27 +203,13 @@ export class SchedulerService implements ISchedulerService {
     await this.runNegotiationsSyncAndNotify();
     await this.runAutoBumpResume();
 
-    this.llmHealthJob = new Cron('*/5 * * * *', { protect: true }, async () => {
-      await this.checkLlmAvailabilityAndNotify();
-    });
-    this.syncNegotiationsJob = new Cron(this.syncNegotiationsCronPattern, { protect: true }, async () => {
-      await this.runNegotiationsSyncAndNotify();
-    });
-    this.autoBumpResumeJob = new Cron(this.autoBumpCronPattern, { protect: true }, async () => {
-      await this.runAutoBumpResume();
-    });
-    this.autoApplyJob = new Cron(this.autoApplyCronPattern, { protect: true }, async () => {
-      await this.runAutoApplyCycle();
-    });
-    this.tgChannelAutoApplyJob = new Cron(this.tgChannelCronPattern, { protect: true }, async () => {
-      await this.runTgChannelAutoApplyCycle();
-    });
-    this.syncUnreadMessagesJob = new Cron(this.syncUnreadMessagesCronPattern, { protect: true }, async () => {
-      await this.runUnreadMessagesSync();
-    });
-    this.storageRetentionJob = new Cron('0 0 * * *', { protect: true }, async () => {
-      await this.runStorageRetentionJob();
-    });
+    this.llmHealthJob = new Cron('*/5 * * * *', { protect: true }, async () => { await this.checkLlmAvailabilityAndNotify(); });
+    this.syncNegotiationsJob = new Cron(this.syncNegotiationsCronPattern, { protect: true }, async () => { await this.runNegotiationsSyncAndNotify(); });
+    this.autoBumpResumeJob = new Cron(this.autoBumpCronPattern, { protect: true }, async () => { await this.runAutoBumpResume(); });
+    this.autoApplyJob = new Cron(this.autoApplyCronPattern, { protect: true }, async () => { await this.runAutoApplyCycle(); });
+    this.tgChannelAutoApplyJob = new Cron(this.tgChannelCronPattern, { protect: true }, async () => { await this.runTgChannelAutoApplyCycle(); });
+    this.syncUnreadMessagesJob = new Cron(this.syncUnreadMessagesCronPattern, { protect: true }, async () => { await this.runUnreadMessagesSync(); });
+    this.storageRetentionJob = new Cron('0 0 * * *', { protect: true }, async () => { await this.runStorageRetentionJob(); });
 
     void this.runUnreadMessagesSync();
 
@@ -239,16 +225,10 @@ export class SchedulerService implements ISchedulerService {
     logger.info('Остановка фоновых задач планировщика...');
     this.stopRequested = true;
     this.abortPendingSleep();
-    const jobs = [
-      this.autoApplyJob,
-      this.tgChannelAutoApplyJob,
-      this.syncNegotiationsJob,
-      this.syncUnreadMessagesJob,
-      this.autoBumpResumeJob,
-      this.llmHealthJob,
-      this.storageRetentionJob,
-    ];
-    for (const job of jobs) {
+    for (const job of [
+      this.autoApplyJob, this.tgChannelAutoApplyJob, this.syncNegotiationsJob,
+      this.syncUnreadMessagesJob, this.autoBumpResumeJob, this.llmHealthJob, this.storageRetentionJob,
+    ]) {
       job?.stop();
     }
     this.autoApplyJob = null;
@@ -406,16 +386,23 @@ export class SchedulerService implements ISchedulerService {
       };
     }
 
-    const profile = this.getActiveProfile();
+    let profile = this.getActiveProfile();
     const filter = this.getActiveFilter();
+    let resumeId = this.getActiveResumeId();
 
-    if (!profile || !filter) {
-      const msg = 'Отсутствует профиль резюме (user_profile) или поисковый фильтр (search_filters).';
+    if (!resumeId && typeof this.hhHybrid.checkAuthStatus === 'function') {
+      const authRes = await this.hhHybrid.checkAuthStatus();
+      if (authRes.data?.hhResumeId) {
+        this.configStore.set('HH_RESUME_ID', authRes.data.hhResumeId);
+      }
+      profile = this.getActiveProfile() ?? profile;
+      resumeId = this.getActiveResumeId();
+    }
+
+    if (!profile || (!resumeId && !filter)) {
+      const msg = 'Отсутствует профиль резюме (user_profile) или ID резюме / поисковый фильтр (search_filters).';
       logger.warn(`Цикл автооткликов не может быть запущен: ${msg}`);
-      return {
-        data: null,
-        error: msg,
-      };
+      return { data: null, error: msg };
     }
 
     const llmStatus = await this.checkLlmAvailabilityAndNotify();
@@ -430,9 +417,10 @@ export class SchedulerService implements ISchedulerService {
     this.isCycleRunning = true;
     this.stopRequested = false;
     try {
-      logger.info(
-        `Поиск вакансий по запросу "${filter.queryText}" (сегодня отправлено: ${initialTodayCount}/${dailyLimit})...`
-      );
+      const searchLabel = resumeId
+        ? `по резюме (search/vacancy?resume=${resumeId})`
+        : `по запросу "${filter?.queryText ?? ''}"`;
+      logger.info(`Поиск вакансий ${searchLabel} (сегодня отправлено: ${initialTodayCount}/${dailyLimit})...`);
 
       let appliedCount = 0;
       let skippedCount = 0;
@@ -446,11 +434,12 @@ export class SchedulerService implements ISchedulerService {
         }
 
         const searchResult = await this.hhHybrid.searchVacancies({
-          queryText: filter.queryText,
-          excludedWords: filter.excludedWords,
-          areaId: filter.areaId,
-          schedule: filter.schedule,
-          salaryFrom: filter.salaryFrom,
+          resumeId,
+          queryText: filter?.queryText,
+          excludedWords: filter?.excludedWords,
+          areaId: filter?.areaId,
+          schedule: filter?.schedule,
+          salaryFrom: filter?.salaryFrom,
           page,
           perPage: 50,
         });
@@ -521,7 +510,7 @@ export class SchedulerService implements ISchedulerService {
 
           const item = unappliedVacancies[idx]!;
 
-          if (filter.excludedWords) {
+          if (filter?.excludedWords) {
             const excludedList = (typeof filter.excludedWords === 'string'
               ? filter.excludedWords.split(/[,\s]+/)
               : Array.isArray(filter.excludedWords)
@@ -532,8 +521,7 @@ export class SchedulerService implements ISchedulerService {
               .filter((w: string) => w.length > 0);
 
             const titleLower = item.name.toLowerCase();
-            const isExcluded = excludedList.some((w: string) => titleLower.includes(w));
-            if (isExcluded) {
+            if (excludedList.some((w: string) => titleLower.includes(w))) {
               logger.info(`Вакансия "${item.name}" (ID: ${item.id}) отфильтрована по excludedWords.`);
               skippedCount += 1;
               continue;
@@ -968,6 +956,13 @@ export class SchedulerService implements ISchedulerService {
 
   private getActiveFilter(): SearchFilter | null {
     return this.db.select().from(searchFilters).limit(1).get() ?? null;
+  }
+
+  private getActiveResumeId(): string | null {
+    return (
+      extractHhResumeId(this.configStore.get('HH_RESUME_ID').data) ??
+      extractHhResumeId(getExtendedUserProfile(this.db)?.hhResumeId)
+    );
   }
 
   private async notifyApplicationSentRealtime(

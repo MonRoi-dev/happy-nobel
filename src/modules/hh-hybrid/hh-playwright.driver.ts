@@ -11,6 +11,7 @@ import {
 } from './hh-captcha.detector.ts';
 import {
   buildHhSearchVacanciesUrl,
+  extractHhResumeId,
   HhVacancyFullResponseSchema,
   HhVacancySearchResponseSchema,
   isBrowserClosedError,
@@ -54,8 +55,8 @@ export interface ScrapedVacancyDetailsResult {
 }
 
 export interface PlaywrightBrowserDriver {
-  loginAndScrapeResume(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
-  verifySessionAndScrapeResume?(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  loginAndScrapeResume(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>>;
+  verifySessionAndScrapeResume?(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>>;
   notifyLoginConfirmed?(): void;
   searchVacanciesInBrowser(
     sessionDir: string,
@@ -71,30 +72,38 @@ export interface PlaywrightBrowserDriver {
   closeWarmSession?(): Promise<void>;
 }
 
-async function scrapeResumeFromResumesPage(
+export async function scrapeResumeFromResumesPage(
   page: Page,
   webBaseUrl: string
-): Promise<{ hhResumeTitle: string; resumeRawText: string }> {
+): Promise<{ hhResumeTitle: string; resumeRawText: string; hhResumeId: string | null }> {
   const firstResumeLink = page.locator('a[data-qa^="resume-card-link"], a[href*="/resume/"]').first();
   const linkCount = await firstResumeLink.count().catch(() => 0);
   let hhResumeTitle = 'Основное резюме HH.ru';
   let resumeHref: string | null = null;
+  let hhResumeId: string | null = null;
   if (linkCount > 0) {
     const rawTitle = (await firstResumeLink.innerText().catch(() => ''))?.trim();
     const firstLine = rawTitle ? rawTitle.split('\n')[0]?.trim() : '';
     if (firstLine) hhResumeTitle = firstLine;
     const href = await firstResumeLink.getAttribute('href').catch(() => null);
-    if (href) resumeHref = href.startsWith('http') ? href : `${webBaseUrl}${href}`;
+    if (href) {
+      resumeHref = href.startsWith('http') ? href : `${webBaseUrl}${href}`;
+      hhResumeId = extractHhResumeId(href);
+    }
   }
   if (resumeHref) {
     await page.goto(resumeHref, { waitUntil: 'domcontentloaded' }).catch(() => undefined);
     await page.waitForTimeout(1500);
+    if (!hhResumeId) {
+      hhResumeId = extractHhResumeId(page.url());
+    }
   }
   const bodyText = await page.locator('main, [data-qa="resume-block"], body').first().innerText().catch(() => '');
   const resumeRawText = bodyText.replace(/[ \t]+/g, ' ').trim();
   return {
     hhResumeTitle,
     resumeRawText: resumeRawText.length >= 20 ? resumeRawText : hhResumeTitle,
+    hhResumeId,
   };
 }
 
@@ -248,7 +257,7 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
 
   public async loginAndScrapeResume(
     sessionDir: string
-  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>> {
     let context: BrowserContext | null = null;
     let currentPage: Page | null = null;
     try {
@@ -336,7 +345,7 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
 
   public async verifySessionAndScrapeResume(
     sessionDir: string
-  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string; hhResumeId?: string | null }>> {
     let context: BrowserContext | null = null;
     let currentPage: Page | null = null;
     try {

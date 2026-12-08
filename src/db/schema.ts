@@ -17,6 +17,7 @@ export const userProfilesExtended = sqliteTable('user_profile', {
   hhResumeTitle: text('hhResumeTitle').notNull(),
   resumeRawText: text('resumeRawText').notNull(),
   customPromptRules: text('customPromptRules'),
+  hhResumeId: text('hhResumeId'),
   resumePdfPath: text('resumePdfPath'),
   resumeTelegramFileId: text('resumeTelegramFileId'),
   applicantName: text('applicantName'),

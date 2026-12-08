@@ -9,7 +9,7 @@ import {
   type AppDatabase,
 } from '../../db/index.ts';
 import { searchFilters } from '../../db/schema.ts';
-import type { IConfigStore, SafeResult } from '../config-store/index.ts';
+import { extractHhResumeId, type IConfigStore, type SafeResult } from '../config-store/index.ts';
 import type { ILlmService } from '../llm/index.ts';
 import { extractApplicantProfileFields } from '../parser/index.ts';
 import {
@@ -419,52 +419,46 @@ export function createUploadResumeConversation(deps: WizardDeps) {
 
 export function createSearchFiltersConversation(deps: WizardDeps) {
   return async (conversation: BotConversation, ctx: Context): Promise<void> => {
+    const currentResumeId = await conversation.external(
+      () => extractHhResumeId(deps.configStore.get('HH_RESUME_ID').data) ?? extractHhResumeId(getExtendedUserProfile(deps.db)?.hhResumeId)
+    );
     await ctx.reply(
-      '🔍 <b>Настройка фильтров поиска вакансий</b>\nВведите ключевые слова, должность и стек (например: <code>Node.js TypeScript Backend</code>):',
+      `🔍 <b>Настройка поиска по резюме (search/vacancy?resume=...) и локальных фильтров</b>\n\n` +
+      `Текущий ID резюме: <code>${escapeHtml(currentResumeId ?? 'не задан (определится при входе)')}</code>\n\n` +
+      `Введите ID резюме или ссылку вида <code>https://hh.ru/resume/{id}</code> (или отправьте <code>-</code>, чтобы оставить текущий):`,
       { parse_mode: 'HTML' }
     );
-    const queryMsg = await conversation.waitFor('message:text');
-    const queryText = queryMsg.message.text.trim();
+    const resumeMsg = await conversation.waitFor('message:text');
+    const rawResumeInput = resumeMsg.message.text.trim();
+    if (rawResumeInput !== '-') {
+      const parsedId = extractHhResumeId(rawResumeInput);
+      if (parsedId) {
+        await conversation.external(() => {
+          deps.configStore.set('HH_RESUME_ID', parsedId);
+        });
+      } else {
+        await ctx.reply('⚠️ Не удалось распознать ID резюме, сохранен предыдущий ID.');
+      }
+    }
 
     await ctx.reply(
-      'Введите слова-исключения через запятую (например: <code>PHP, 1C, Junior</code>) или <code>-</code>, чтобы пропустить:',
+      'Введите локальные слова-исключения в заголовках вакансий через запятую (например: <code>PHP, 1C, Junior</code>) или <code>-</code>, чтобы пропустить:',
       { parse_mode: 'HTML' }
     );
     const excludedMsg = await conversation.waitFor('message:text');
     const excludedWords = excludedMsg.message.text.trim() === '-' ? null : excludedMsg.message.text.trim();
 
-    await ctx.reply(
-      'Введите код региона HH.ru (например: <code>113</code> — Россия, <code>1</code> — Москва, или <code>-</code> для поиска везде):',
-      { parse_mode: 'HTML' }
-    );
-    const areaMsg = await conversation.waitFor('message:text');
-    const areaId = areaMsg.message.text.trim() === '-' ? null : areaMsg.message.text.trim();
-
-    await ctx.reply(
-      'Введите график работы (<code>remote</code> — удаленная работа, <code>fullDay</code> — полный день, или <code>-</code> для любого):',
-      { parse_mode: 'HTML' }
-    );
-    const scheduleMsg = await conversation.waitFor('message:text');
-    const schedule = scheduleMsg.message.text.trim() === '-' ? null : scheduleMsg.message.text.trim();
-
-    await ctx.reply(
-      'Введите минимальную зарплату в рублях числом (например: <code>250000</code>) или <code>-</code>, чтобы не фильтровать:',
-      { parse_mode: 'HTML' }
-    );
-    const salaryMsg = await conversation.waitFor('message:text');
-    const rawSalary = salaryMsg.message.text.trim();
-    const salaryFrom = /^\d+$/.test(rawSalary) ? Number.parseInt(rawSalary, 10) : null;
-
     await conversation.external(() => {
+      const existing = deps.db.select().from(searchFilters).limit(1).get();
       deps.db.delete(searchFilters).run();
       deps.db
         .insert(searchFilters)
         .values({
-          queryText,
+          queryText: existing?.queryText ?? 'resume-filter',
           excludedWords,
-          areaId,
-          schedule,
-          salaryFrom,
+          areaId: existing?.areaId ?? null,
+          schedule: existing?.schedule ?? null,
+          salaryFrom: existing?.salaryFrom ?? null,
         })
         .run();
     });
@@ -472,7 +466,7 @@ export function createSearchFiltersConversation(deps: WizardDeps) {
     const menuText = await conversation.external(() => deps.buildMainMenuText());
     const menuKb = await conversation.external(() => deps.buildMainMenuKeyboard());
 
-    await ctx.reply('✅ Фильтры поиска вакансий сохранены!');
+    await ctx.reply('✅ Настройки поиска по резюме и слова-исключения сохранены!');
     await ctx.reply(menuText, {
       parse_mode: 'HTML',
       reply_markup: menuKb,

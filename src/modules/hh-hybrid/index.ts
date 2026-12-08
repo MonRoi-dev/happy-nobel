@@ -6,10 +6,12 @@ export * from './hh-browser.service.ts';
 export {
   buildHhSearchVacanciesUrl,
   DefaultPlaywrightBrowserDriver,
+  extractHhResumeId,
   formatSalaryText,
   HhHybridService,
   isTrackerUrl,
   normalizeScrapedNegotiationStatus,
+  scrapeResumeFromResumesPage,
   stripHtmlTags,
   TRACKER_DOMAINS,
   type HhHybridOptions,

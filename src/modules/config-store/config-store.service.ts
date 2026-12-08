@@ -30,6 +30,7 @@ export const APP_SETTING_KEYS = [
   'TG_CHANNEL_AUTORESPONDER_ENABLED',
   'TG_JOB_CHANNELS',
   'LAST_RESUME_BUMP_TIME',
+  'HH_RESUME_ID',
 ] as const;
 
 export const AppSettingKeySchema = z.enum(APP_SETTING_KEYS);
@@ -94,6 +95,25 @@ export function normalizeTgJobChannelUrl(raw: string): string | null {
   return null;
 }
 
+export function extractHhResumeId(raw: string | null | undefined): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  const pathMatch = trimmed.match(/\/resume\/([a-zA-Z0-9_-]{6,64})/i);
+  if (pathMatch?.[1]) {
+    return pathMatch[1];
+  }
+  const queryMatch = trimmed.match(/(?:^|[?&])resume=([a-zA-Z0-9_-]{6,64})/i);
+  if (queryMatch?.[1]) {
+    return queryMatch[1];
+  }
+  if (/^[a-zA-Z0-9_-]{6,64}$/.test(trimmed)) {
+    return trimmed;
+  }
+  return null;
+}
+
 export const PaginationSchema = z.object({
   limit: z.number().int().min(1).max(100).default(50),
   offset: z.number().int().min(0).default(0),
@@ -143,6 +163,8 @@ export interface IConfigStore {
   setAutoBumpResumeEnabled(enabled: boolean): SafeResult<boolean>;
   getLastResumeBumpTime(): SafeResult<number>;
   setLastResumeBumpTime(timestamp: number): SafeResult<number>;
+  getHhResumeId?(): SafeResult<string | null>;
+  setHhResumeId?(resumeIdOrUrl: string): SafeResult<string>;
   isAnswerQuestionsEnabled(): SafeResult<boolean>;
   setAnswerQuestionsEnabled(enabled: boolean): SafeResult<boolean>;
   isSkipForeignVacanciesEnabled(): SafeResult<boolean>;
@@ -426,6 +448,18 @@ export class ConfigStoreService implements IConfigStore {
       return { data: null, error: res.error };
     }
     return { data: timestamp, error: null };
+  }
+
+  public getHhResumeId(): SafeResult<string | null> {
+    const res = this.get('HH_RESUME_ID');
+    if (res.error) {
+      return { data: null, error: res.error };
+    }
+    return { data: extractHhResumeId(res.data), error: null };
+  }
+
+  public setHhResumeId(resumeIdOrUrl: string): SafeResult<string> {
+    return this.set('HH_RESUME_ID', resumeIdOrUrl);
   }
 
   public isAnswerQuestionsEnabled(): SafeResult<boolean> {
@@ -757,6 +791,13 @@ export class ConfigStoreService implements IConfigStore {
       return parsed.success
         ? { data: String(parsed.data), error: null }
         : { data: null, error: 'GPU_LOAD_THRESHOLD must be an integer between 5 and 95' };
+    }
+
+    if (key === 'HH_RESUME_ID') {
+      const extracted = extractHhResumeId(trimmed);
+      return extracted
+        ? { data: extracted, error: null }
+        : { data: null, error: 'Некорректный ID или ссылка на резюме HH.ru' };
     }
 
     return { data: trimmed, error: null };

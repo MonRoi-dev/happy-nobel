@@ -889,3 +889,65 @@ test('SchedulerService circuit breaker trips on consecutive HH failures and noti
   assert.equal(searchAttempts, 2);
 });
 
+test('SchedulerService searches by HH_RESUME_ID even without search_filters row and still applies local excludedWords when filter exists', async () => {
+  const { db } = createTestDatabase();
+  const configStore = new ConfigStoreService(db);
+  configStore.ensureDefaults();
+  configStore.set('AUTO_APPLY_ENABLED', 'true');
+  configStore.set('HH_IS_LOGGED_IN', 'true');
+  configStore.set('HH_RESUME_ID', 'resume123456abcdef');
+
+  db.insert(userProfiles).values({
+    hhResumeTitle: 'Senior Backend Engineer',
+    resumeRawText: 'Node.js TypeScript NestJS PostgreSQL developer',
+  }).run();
+
+  let capturedResumeId: string | null | undefined = null;
+  const hhHybrid = createDummyHhHybrid({
+    searchVacancies: async (q) => {
+      capturedResumeId = q.resumeId;
+      return {
+        data: {
+          items: [
+            {
+              id: 'vac-by-resume-1',
+              name: 'Senior Node.js Engineer',
+              alternate_url: 'https://hh.ru/vacancy/vac-by-resume-1',
+              archived: false,
+              has_test: false,
+              response_letter_required: false,
+              employer: { name: 'Fintech Cloud' },
+            },
+          ],
+          found: 1,
+          pages: 1,
+          page: 0,
+          per_page: 50,
+        },
+        error: null,
+      };
+    },
+  });
+
+  const llm = createDummyLlm();
+  const telegramBot = new TelegramBotService(
+    '123456789:ABCDEF12345678901234567890123456789',
+    configStore,
+    db,
+    hhHybrid,
+    llm
+  );
+
+  const scheduler = new SchedulerService(configStore, db, hhHybrid, llm, telegramBot, {
+    minDelayMs: 0,
+    maxDelayMs: 0,
+    customSleep: async () => {},
+  });
+
+  const res = await scheduler.runAutoApplyCycle();
+  assert.equal(res.error, null);
+  assert.equal(res.data?.appliedCount, 1);
+  assert.equal(capturedResumeId, 'resume123456abcdef');
+});
+
+

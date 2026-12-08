@@ -16,9 +16,12 @@ import {
   type HhApplyFormContext,
 } from '../src/modules/hh-hybrid/hh-apply-fsm.ts';
 import {
+  buildHhSearchVacanciesUrl,
   DefaultPlaywrightBrowserDriver,
+  extractHhResumeId,
   HhHybridService,
   isTrackerUrl,
+  scrapeResumeFromResumesPage,
   type PlaywrightBrowserDriver,
   type ScrapedVacancyDetailsResult,
   type WarmBrowserSessionOptions,
@@ -688,5 +691,90 @@ test('DefaultPlaywrightBrowserDriver awaits waitForCaptchaSessionClosed before l
   assert.equal(launchStarted, true);
   assert.equal(bumpFinished, true);
 });
+
+test('extractHhResumeId and buildHhSearchVacanciesUrl build pure search/vacancy?resume={id} URL when resumeId is present', () => {
+  assert.equal(extractHhResumeId('a1b2c3d4ff01234567890abcdef'), 'a1b2c3d4ff01234567890abcdef');
+  assert.equal(
+    extractHhResumeId('https://hh.ru/resume/a1b2c3d4ff01234567890abcdef?hhtmFrom=resume_list'),
+    'a1b2c3d4ff01234567890abcdef'
+  );
+  assert.equal(
+    extractHhResumeId('search/vacancy?resume=a1b2c3d4ff01234567890abcdef'),
+    'a1b2c3d4ff01234567890abcdef'
+  );
+  assert.equal(extractHhResumeId(''), null);
+
+  const resumeUrl = buildHhSearchVacanciesUrl('https://hh.ru', {
+    resumeId: 'a1b2c3d4ff01234567890abcdef',
+    queryText: 'Node.js TypeScript',
+    excludedWords: 'PHP, 1C',
+    areaId: '113',
+    schedule: 'remote',
+    salaryFrom: 250000,
+    page: 0,
+    perPage: 50,
+  });
+
+  assert.equal(
+    resumeUrl,
+    'https://hh.ru/search/vacancy?resume=a1b2c3d4ff01234567890abcdef&page=0&items_on_page=50'
+  );
+});
+
+test('scrapeResumeFromResumesPage extracts hhResumeId from resume card href and HhHybridService persists it for searchVacancies', async () => {
+  const fakePage = {
+    goto: async () => {},
+    waitForTimeout: async () => {},
+    url: () => 'https://hh.ru/resume/9988776655aabbccdd',
+    locator: (selector: string) => ({
+      count: async () => 1,
+      first: () => ({
+        count: async () => 1,
+        innerText: async () =>
+          selector.includes('resume-card-link')
+            ? 'Senior Backend Node.js Engineer'
+            : 'Опытный разработчик Node.js TypeScript PostgreSQL 6 лет коммерческого опыта',
+        getAttribute: async (attr: string) =>
+          attr === 'href' ? '/resume/9988776655aabbccdd?hhtmFrom=resume_list' : null,
+      }),
+    }),
+  } as unknown as Page;
+
+  const scraped = await scrapeResumeFromResumesPage(fakePage, 'https://hh.ru');
+  assert.equal(scraped.hhResumeTitle, 'Senior Backend Node.js Engineer');
+  assert.equal(scraped.hhResumeId, '9988776655aabbccdd');
+
+  const { sqlite, db } = createTestDatabase();
+  const configStore = new ConfigStoreService(db);
+  configStore.ensureDefaults();
+
+  let capturedSearchQuery: unknown = null;
+  const customDriver: PlaywrightBrowserDriver = {
+    loginAndScrapeResume: async () => ({
+      data: scraped,
+      error: null,
+    }),
+    searchVacanciesInBrowser: async (_dir, query) => {
+      capturedSearchQuery = query;
+      return { data: { items: [], found: 0, page: 0, pages: 0, per_page: 50 }, error: null };
+    },
+    scrapeVacancyDetailsInBrowser: async () => ({ data: null as never, error: null }),
+    applyInBrowser: async () => ({ data: true, error: null }),
+    scrapeNegotiationsInBrowser: async () => ({ data: [], error: null }),
+    bumpResumeInBrowser: async () => ({ data: 'not_ready', error: null }),
+  };
+
+  const hybrid = new HhHybridService(configStore, db, { customDriver });
+  const loginRes = await hybrid.loginInteractive();
+  assert.equal(loginRes.error, null);
+  assert.equal(configStore.get('HH_RESUME_ID').data, '9988776655aabbccdd');
+
+  const searchRes = await hybrid.searchVacancies({ page: 0, perPage: 50 });
+  assert.equal(searchRes.error, null);
+  assert.equal((capturedSearchQuery as { resumeId?: string })?.resumeId, '9988776655aabbccdd');
+
+  sqlite.close();
+});
+
 
 
