@@ -743,36 +743,100 @@ export function registerSniperAndFiltersHandlers(
     });
   });
 
+  let manualDiscoverRunning = false;
+
   bot.callbackQuery(/^sniper:/, async (ctx) => {
     const data = ctx.callbackQuery.data;
     const isDiscover = data === 'sniper:discover';
     const isApplyNow = data.startsWith('sniper:now:');
-    const answeredUpfront = isDiscover || isApplyNow;
 
     if (isDiscover) {
-      await ctx.answerCallbackQuery('🔍 Запускаю сбор и оценку вакансий...').catch(() => undefined);
-    } else if (isApplyNow) {
-      await ctx.answerCallbackQuery({ text: '🚀 Запускаю отклик...' }).catch(() => undefined);
+      if (manualDiscoverRunning) {
+        await ctx.answerCallbackQuery('⏳ Сбор и оценка уже выполняются...').catch(() => undefined);
+        return;
+      }
+      manualDiscoverRunning = true;
+      await ctx.answerCallbackQuery('🔍 Сбор и оценка запущены в фоне...').catch(() => undefined);
+      void (async () => {
+        try {
+          const res = await handleSniperCallback(data, deps);
+          if (res.error || !res.data) {
+            await ctx
+              .reply(`❌ ${escapeHtml(res.error ?? 'Ошибка снайпера')}`, { parse_mode: 'HTML' })
+              .catch(() => undefined);
+            return;
+          }
+          if (res.data.updatedText !== undefined) {
+            await deps
+              .safeEditMessageText(ctx, res.data.updatedText, {
+                parse_mode: 'HTML',
+                reply_markup: res.data.updatedKeyboard,
+                link_preview_options: { is_disabled: true },
+              })
+              .catch(() => undefined);
+          }
+          if (res.data.toast) {
+            await ctx.reply(escapeHtml(res.data.toast), { parse_mode: 'HTML' }).catch(() => undefined);
+          }
+        } catch (err) {
+          await ctx
+            .reply(
+              `❌ Ошибка сбора: ${escapeHtml(err instanceof Error ? err.message : String(err))}`,
+              { parse_mode: 'HTML' }
+            )
+            .catch(() => undefined);
+        } finally {
+          manualDiscoverRunning = false;
+        }
+      })();
+      return;
+    }
+
+    if (isApplyNow) {
+      await ctx.answerCallbackQuery({ text: '🚀 Запускаю отклик в фоне...' }).catch(() => undefined);
+      void (async () => {
+        try {
+          const res = await handleSniperCallback(data, deps);
+          if (res.error || !res.data) {
+            await ctx
+              .reply(`❌ ${escapeHtml(res.error ?? 'Ошибка снайпера')}`, { parse_mode: 'HTML' })
+              .catch(() => undefined);
+            return;
+          }
+          if (res.data.toast && res.data.toast.startsWith('⏳')) {
+            await ctx.reply(escapeHtml(res.data.toast), { parse_mode: 'HTML' }).catch(() => undefined);
+          }
+          if (res.data.updatedText !== undefined) {
+            await deps
+              .safeEditMessageText(ctx, res.data.updatedText, {
+                parse_mode: 'HTML',
+                reply_markup: res.data.updatedKeyboard,
+                link_preview_options: { is_disabled: true },
+              })
+              .catch(() => undefined);
+          }
+        } catch (err) {
+          await ctx
+            .reply(
+              `❌ Ошибка отклика: ${escapeHtml(err instanceof Error ? err.message : String(err))}`,
+              { parse_mode: 'HTML' }
+            )
+            .catch(() => undefined);
+        }
+      })();
+      return;
     }
 
     const res = await handleSniperCallback(data, deps);
     if (res.error || !res.data) {
-      if (answeredUpfront) {
-        await ctx.reply(`❌ ${escapeHtml(res.error ?? 'Ошибка снайпера')}`, { parse_mode: 'HTML' });
-      } else {
-        await ctx.answerCallbackQuery({
-          text: `❌ ${res.error ?? 'Ошибка снайпера'}`,
-          show_alert: true,
-        });
-      }
+      await ctx.answerCallbackQuery({
+        text: `❌ ${res.error ?? 'Ошибка снайпера'}`,
+        show_alert: true,
+      });
       return;
     }
 
-    if (!answeredUpfront) {
-      await ctx.answerCallbackQuery(res.data.toast);
-    } else if (isApplyNow && res.data.toast && res.data.toast.startsWith('⏳')) {
-      await ctx.reply(escapeHtml(res.data.toast), { parse_mode: 'HTML' });
-    }
+    await ctx.answerCallbackQuery(res.data.toast);
 
     if (res.data.enterConversation) {
       await ctx.conversation.enter(res.data.enterConversation);

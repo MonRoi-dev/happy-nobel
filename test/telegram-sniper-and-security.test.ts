@@ -610,13 +610,115 @@ test('registerSniperAndFiltersHandlers answers sniper:now callback upfront befor
     } as unknown as Context;
 
     await (sniperCallbackHandler as (ctx: Context) => Promise<void>)(mockCtx);
+    await new Promise((resolve) => setTimeout(resolve, 10));
 
     assert.deepEqual(events, [
-      'answer:🚀 Запускаю отклик...',
+      'answer:🚀 Запускаю отклик в фоне...',
       'apply:v1',
       'edit',
     ]);
   } finally {
+    dbCtx.close();
+  }
+});
+
+test('registerSniperAndFiltersHandlers runs sniper:discover in background without blocking bot updates', async () => {
+  const dbCtx = createDatabaseContext(':memory:');
+  let releaseDiscovery: () => void = () => {};
+  try {
+    const configStore = new ConfigStoreService(dbCtx.db);
+    configStore.ensureDefaults();
+
+    const bot = new Bot<BotContext>('123456789:ABCDEF12345678901234567890123456789');
+    let sniperCallbackHandler: ((ctx: Context) => Promise<void>) | null = null;
+    bot.callbackQuery = ((trigger: unknown, handler: (ctx: Context) => Promise<void>) => {
+      if (trigger instanceof RegExp && trigger.source === '^sniper:') {
+        sniperCallbackHandler = handler;
+      }
+      return bot;
+    }) as never;
+
+    let discoveryCalls = 0;
+    let editCalls = 0;
+    const mockSniper: ISniperService = {
+      runDiscoveryCycle: async () => {
+        discoveryCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseDiscovery = resolve;
+        });
+        return {
+          data: {
+            filtersChecked: 1,
+            fetchedCount: 0,
+            insertedCount: 0,
+            updatedCount: 0,
+            expiredCount: 0,
+            prefilteredRejectedCount: 0,
+            shortlistedCount: 0,
+            blocked: false,
+          },
+          error: null,
+        };
+      },
+      runScoringCycle: async () => ({
+        data: {
+          processedCount: 0,
+          cacheHitsCount: 0,
+          detailsFetchedCount: 0,
+          llmEvaluatedCount: 0,
+          queuedCount: 0,
+          approvalPendingCount: 0,
+          rejectedCount: 0,
+          expiredCount: 0,
+          blocked: false,
+        },
+        error: null,
+      }),
+      runDispatchCycle: async () => ({ data: null, error: 'unused' }),
+      approveCandidate: async () => ({ data: true, error: null }),
+      rejectCandidate: async () => ({ data: true, error: null }),
+      blacklistAndRejectCompany: async () => ({ data: 0, error: null }),
+      getStatusSummary: () => makeSummary(),
+    };
+
+    registerSniperAndFiltersHandlers(bot, {
+      configStore,
+      db: dbCtx.db,
+      sniperService: mockSniper,
+      safeEditMessageText: async () => {
+        editCalls += 1;
+      },
+    });
+
+    assert.ok(sniperCallbackHandler);
+    const answers: string[] = [];
+    const mockCtx = {
+      callbackQuery: { data: 'sniper:discover' },
+      answerCallbackQuery: async (opts?: unknown) => {
+        const text = typeof opts === 'string' ? opts : (opts as { text?: string })?.text;
+        answers.push(text ?? '');
+      },
+      reply: async () => {},
+    } as unknown as Context;
+
+    const startMs = Date.now();
+    await (sniperCallbackHandler as (ctx: Context) => Promise<void>)(mockCtx);
+    const elapsedMs = Date.now() - startMs;
+
+    assert.ok(elapsedMs < 100, `Expected sniper:discover callback to return immediately, took ${elapsedMs}ms`);
+    assert.equal(discoveryCalls, 1);
+    assert.equal(editCalls, 0);
+
+    // Second click while running should be ignored with an in-flight toast
+    await (sniperCallbackHandler as (ctx: Context) => Promise<void>)(mockCtx);
+    assert.equal(discoveryCalls, 1);
+    assert.equal(answers.length, 2);
+
+    releaseDiscovery();
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(editCalls, 1);
+  } finally {
+    releaseDiscovery();
     dbCtx.close();
   }
 });
