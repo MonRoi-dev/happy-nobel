@@ -440,6 +440,7 @@ export class TelegramBotService implements ITelegramBotService {
       bot: this.bot,
       configStore: this.configStore,
       db: this.db,
+      hhHybrid: this.hhHybrid,
       buildMainMenuText: () => this.buildMainMenuText(),
       buildMainMenuKeyboard: () => this.buildMainMenuKeyboard(),
       buildLlmStatusText: () => this.buildLlmStatusText(),
@@ -557,6 +558,10 @@ export class TelegramBotService implements ITelegramBotService {
 
     this.bot.callbackQuery('menu:login_hh', async (ctx) => {
       await ctx.answerCallbackQuery();
+      if (this.hhHybrid.startHeadlessOtpLogin || this.hhHybrid.loginWithCookie) {
+        await ctx.conversation.enter('hhLoginWizard');
+        return;
+      }
       await this.handleInteractiveLogin(ctx);
     });
 

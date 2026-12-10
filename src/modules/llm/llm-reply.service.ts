@@ -3,6 +3,11 @@ import type { IConfigStore, SafeResult } from '../config-store/index.ts';
 import type { ChatMessageBubble } from '../hh-hybrid/index.ts';
 import { agentLogger, type IAgentLoggerService } from '../logger/index.ts';
 import type { IGamingModeService } from './gaming-mode.service.ts';
+import {
+  isOpenAiCompatibleEndpoint,
+  requestOpenAiChatCompletion,
+  resolveEffectiveLlmConfig,
+} from './openai-compat.client.ts';
 
 export const LlmChatReplySchema = z.object({
   replyText: z.string().min(10).max(1500),
@@ -109,9 +114,11 @@ export class LlmReplyService implements ILlmReplyService {
     const traceId = input.traceId ?? this.loggerService.createTraceId();
     const startTime = Date.now();
 
-    let baseUrl = (this.configStore.get('LLM_BASE_URL').data ?? '').trim() || 'http://127.0.0.1:11434';
-    let modelName = (this.configStore.get('LLM_MODEL_NAME').data ?? '').trim() || 'gemma4:64k';
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+    let baseUrl = effective.baseUrl;
+    let modelName = effective.model;
     let isNpu = false;
+    let isCloud = effective.isOpenAiCompat;
 
     if (this.gamingModeService) {
       const routed = await this.gamingModeService.resolveRoutingTarget();
@@ -119,103 +126,139 @@ export class LlmReplyService implements ILlmReplyService {
         baseUrl = routed.data.baseUrl;
         modelName = routed.data.model;
         isNpu = routed.data.provider === 'npu';
+        isCloud =
+          routed.data.provider === 'cloud' ||
+          isOpenAiCompatibleEndpoint(baseUrl, effective.apiKey);
       }
     }
 
     const userPrompt = buildUserPrompt(input, isNpu);
-    const requestBody = {
-      model: modelName,
-      system: SYSTEM_PROMPT,
-      prompt: userPrompt,
-      format: 'json',
-      stream: false,
-      keep_alive: '2m',
-      options: {
-        temperature: input.temperature ?? 0.35,
-      },
-    };
-
-    const targetUrl = `${baseUrl.replace(/\/+$/, '')}/api/generate`;
     let rawResponseContent = '';
 
-    try {
-      let response: Response;
+    if (isCloud) {
       try {
-        response = await this.fetchFn(targetUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(requestBody),
-          signal: AbortSignal.timeout(this.requestTimeoutMs),
+        rawResponseContent = await requestOpenAiChatCompletion({
+          baseUrl,
+          apiKey: effective.apiKey,
+          model: modelName,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: userPrompt },
+          ],
+          temperature: input.temperature ?? 0.35,
+          jsonMode: true,
+          enableThinking: false,
+          timeoutMs: this.requestTimeoutMs,
+          fetchFn: this.fetchFn,
         });
-        if (!response.ok) {
-          throw new Error(`HTTP ${response.status}: ${response.statusText || 'Ollama request failed'}`);
-        }
-      } catch (primaryErr) {
-        if (isNpu) {
-          const fallbackBaseUrl =
-            (this.configStore.get('LLM_BASE_URL').data ?? '').trim() || 'http://127.0.0.1:11434';
-          const fallbackModel =
-            (this.configStore.get('LLM_MODEL_NAME').data ?? '').trim() || 'gemma4:64k';
-          const fallbackTargetUrl = `${fallbackBaseUrl.replace(/\/+$/, '')}/api/generate`;
-          const fallbackPrompt = buildUserPrompt(input, false);
-          const fallbackBody = {
-            model: fallbackModel,
-            system: SYSTEM_PROMPT,
-            prompt: fallbackPrompt,
-            format: 'json',
-            stream: false,
-            keep_alive: '2m',
-            options: {
-              temperature: input.temperature ?? 0.35,
-              num_ctx: 8192,
-            },
-          };
-          response = await this.fetchFn(fallbackTargetUrl, {
+      } catch (err) {
+        this.loggerService.logError({
+          traceId,
+          module: 'LLM_SERVICE',
+          action: 'GENERATE_EMPLOYER_REPLY',
+          message: 'Failed to call Cloud LLM API',
+          error: err,
+          hint: 'Verify LLM_BASE_URL, LLM_MODEL_NAME, and NVIDIA_API_KEY / LLM_API_KEY',
+        });
+        return {
+          data: null,
+          error: err instanceof Error ? err.message : 'Failed to call Cloud LLM API',
+        };
+      }
+    } else {
+      const requestBody = {
+        model: modelName,
+        system: SYSTEM_PROMPT,
+        prompt: userPrompt,
+        format: 'json',
+        stream: false,
+        keep_alive: '2m',
+        options: {
+          temperature: input.temperature ?? 0.35,
+        },
+      };
+
+      const targetUrl = `${baseUrl.replace(/\/+$/, '')}/api/generate`;
+
+      try {
+        let response: Response;
+        try {
+          response = await this.fetchFn(targetUrl, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify(fallbackBody),
+            body: JSON.stringify(requestBody),
             signal: AbortSignal.timeout(this.requestTimeoutMs),
           });
           if (!response.ok) {
             throw new Error(`HTTP ${response.status}: ${response.statusText || 'Ollama request failed'}`);
           }
-        } else {
-          throw primaryErr;
+        } catch (primaryErr) {
+          if (isNpu) {
+            const fallbackBaseUrl =
+              (this.configStore.get('LLM_BASE_URL').data ?? '').trim() || 'http://127.0.0.1:11434';
+            const fallbackModel =
+              (this.configStore.get('LLM_MODEL_NAME').data ?? '').trim() || 'gemma4:64k';
+            const fallbackTargetUrl = `${fallbackBaseUrl.replace(/\/+$/, '')}/api/generate`;
+            const fallbackPrompt = buildUserPrompt(input, false);
+            const fallbackBody = {
+              model: fallbackModel,
+              system: SYSTEM_PROMPT,
+              prompt: fallbackPrompt,
+              format: 'json',
+              stream: false,
+              keep_alive: '2m',
+              options: {
+                temperature: input.temperature ?? 0.35,
+                num_ctx: 8192,
+              },
+            };
+            response = await this.fetchFn(fallbackTargetUrl, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(fallbackBody),
+              signal: AbortSignal.timeout(this.requestTimeoutMs),
+            });
+            if (!response.ok) {
+              throw new Error(`HTTP ${response.status}: ${response.statusText || 'Ollama request failed'}`);
+            }
+          } else {
+            throw primaryErr;
+          }
         }
-      }
 
-      const rawJson = (await response.json()) as { response?: unknown };
-      if (typeof rawJson?.response !== 'string') {
-        const shapeError = new Error('Ollama response body does not contain a string "response" field');
+        const rawJson = (await response.json()) as { response?: unknown };
+        if (typeof rawJson?.response !== 'string') {
+          const shapeError = new Error('Ollama response body does not contain a string "response" field');
+          this.loggerService.logError({
+            traceId,
+            module: 'LLM_SERVICE',
+            action: 'GENERATE_EMPLOYER_REPLY',
+            message: 'Failed to call Ollama /api/generate',
+            error: shapeError,
+            hint: 'Verify Ollama server is running at LLM_BASE_URL and model is pulled',
+          });
+          return { data: null, error: shapeError.message };
+        }
+
+        rawResponseContent = rawJson.response;
+      } catch (err) {
         this.loggerService.logError({
           traceId,
           module: 'LLM_SERVICE',
           action: 'GENERATE_EMPLOYER_REPLY',
           message: 'Failed to call Ollama /api/generate',
-          error: shapeError,
+          error: err,
           hint: 'Verify Ollama server is running at LLM_BASE_URL and model is pulled',
         });
-        return { data: null, error: shapeError.message };
+        return {
+          data: null,
+          error: err instanceof Error ? err.message : 'Failed to call Ollama /api/generate',
+        };
       }
-
-      rawResponseContent = rawJson.response;
-    } catch (err) {
-      this.loggerService.logError({
-        traceId,
-        module: 'LLM_SERVICE',
-        action: 'GENERATE_EMPLOYER_REPLY',
-        message: 'Failed to call Ollama /api/generate',
-        error: err,
-        hint: 'Verify Ollama server is running at LLM_BASE_URL and model is pulled',
-      });
-      return {
-        data: null,
-        error: err instanceof Error ? err.message : 'Failed to call Ollama /api/generate',
-      };
     }
 
     try {

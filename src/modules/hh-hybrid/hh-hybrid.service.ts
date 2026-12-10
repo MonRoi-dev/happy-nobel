@@ -60,6 +60,16 @@ export interface SyncNegotiationsSummary {
 
 export interface IHhHybridService {
   loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  startHeadlessOtpLogin?(
+    credential: string
+  ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>>;
+  submitHeadlessOtpCode?(
+    code: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  cancelHeadlessOtpLogin?(): Promise<void>;
+  loginWithCookie?(
+    rawCookieInput: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   confirmLogin?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   checkAuthStatus?(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   searchVacancies(query: VacancySearchQuery): Promise<SafeResult<HhVacancySearchResponse>>;
@@ -131,6 +141,57 @@ export class HhHybridService implements IHhHybridService {
     } finally {
       this.isInteractiveLoginActive = false;
     }
+  }
+
+  public async startHeadlessOtpLogin(
+    credential: string
+  ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>> {
+    if (!this.browserDriver.startHeadlessOtpLogin) {
+      return { data: null, error: 'Headless OTP login is not supported by driver' };
+    }
+    return this.runWithBrowserLock(() =>
+      this.browserDriver.startHeadlessOtpLogin!(this.sessionDir, credential)
+    );
+  }
+
+  public async submitHeadlessOtpCode(
+    code: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+    if (!this.browserDriver.submitHeadlessOtpCode) {
+      return { data: null, error: 'Headless OTP login is not supported by driver' };
+    }
+    return this.runWithBrowserLock(async () => {
+      const result = await this.browserDriver.submitHeadlessOtpCode!(code);
+      if (result.error || !result.data) {
+        return { data: null, error: result.error ?? 'Не удалось подтвердить код HH.ru' };
+      }
+      this.configStore.set('HH_IS_LOGGED_IN', 'true');
+      this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
+      return { data: result.data, error: null };
+    });
+  }
+
+  public async cancelHeadlessOtpLogin(): Promise<void> {
+    if (this.browserDriver.cancelHeadlessOtpLogin) {
+      await this.browserDriver.cancelHeadlessOtpLogin();
+    }
+  }
+
+  public async loginWithCookie(
+    rawCookieInput: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+    if (!this.browserDriver.loginWithCookie) {
+      return { data: null, error: 'Cookie login is not supported by driver' };
+    }
+    return this.runWithBrowserLock(async () => {
+      const result = await this.browserDriver.loginWithCookie!(this.sessionDir, rawCookieInput);
+      if (result.error || !result.data) {
+        return { data: null, error: result.error ?? 'Сессия по cookie не подтверждена HH.ru' };
+      }
+      this.configStore.set('HH_IS_LOGGED_IN', 'true');
+      this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
+      return { data: result.data, error: null };
+    });
   }
 
   public async confirmLogin(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {

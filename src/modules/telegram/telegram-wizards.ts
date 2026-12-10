@@ -10,6 +10,7 @@ import {
 } from '../../db/index.ts';
 import { searchFilters } from '../../db/schema.ts';
 import type { IConfigStore, SafeResult } from '../config-store/index.ts';
+import type { IHhHybridService } from '../hh-hybrid/index.ts';
 import type { ILlmService } from '../llm/index.ts';
 import { extractApplicantProfileFields } from '../parser/index.ts';
 import {
@@ -222,7 +223,11 @@ export async function buildLlmStatusText(llm: ILlmService): Promise<string> {
         ? '🚀 Всегда GPU (ВЫКЛ)'
         : '⚡ Авто (по нагрузке 3D GPU)';
   const providerBadge =
-    s.activeProvider === 'npu' ? '⚡ Intel NPU (OpenVINO)' : '🚀 Дискретная GPU (Ollama)';
+    s.activeProvider === 'cloud'
+      ? '☁️ Cloud API (NVIDIA / OpenAI)'
+      : s.activeProvider === 'npu'
+        ? '⚡ Intel NPU (OpenVINO)'
+        : '🚀 Дискретная GPU (Ollama)';
   const gpuLoadStr =
     typeof s.gpu3dLoadPct === 'number'
       ? `${s.gpu3dLoadPct.toFixed(1)}% (VRAM: ${Math.round(s.vramUsedMb ?? 0)} МБ)`
@@ -311,6 +316,7 @@ export interface WizardDeps {
   readonly bot: Bot<BotContext>;
   readonly configStore: IConfigStore;
   readonly db: AppDatabase;
+  readonly hhHybrid?: IHhHybridService;
   readonly buildMainMenuText: () => string;
   readonly buildMainMenuKeyboard: () => InlineKeyboard;
   readonly buildLlmStatusText: () => Promise<string>;
@@ -673,7 +679,167 @@ export function createAddBlacklistCompanyConversation(deps: WizardDeps) {
   };
 }
 
+export function createHhLoginConversation(deps: WizardDeps) {
+  return async (conversation: BotConversation, ctx: Context): Promise<void> => {
+    const hhHybrid = deps.hhHybrid;
+    if (!hhHybrid || (!hhHybrid.startHeadlessOtpLogin && !hhHybrid.loginWithCookie)) {
+      await ctx.reply('❌ Вход в HH.ru через бота не поддерживается текущей конфигурацией.');
+      return;
+    }
+
+    const showMainMenu = async () => {
+      const mainText = await conversation.external(() => deps.buildMainMenuText());
+      const mainKb = await conversation.external(() => deps.buildMainMenuKeyboard());
+      await ctx.reply(mainText, { parse_mode: 'HTML', reply_markup: mainKb });
+    };
+
+    const methodKb = new InlineKeyboard()
+      .text('📱 По коду (Телефон / Email)', 'hh_login:otp').row()
+      .text('🍪 Вставить Cookie (hhtoken)', 'hh_login:cookie').row()
+      .text('❌ Отмена', 'hh_login:cancel');
+
+    await ctx.reply(
+      [
+        '🔐 <b>Вход в HH.ru через Telegram</b>',
+        '',
+        'Выберите способ авторизации (браузер на сервере открывать не нужно):',
+        '• <b>По коду</b> — бот запросит код подтверждения HH.ru на телефон или почту.',
+        '• <b>Cookie (hhtoken)</b> — мгновенный вход по токену из вашего браузера (если HH.ru запрашивает капчу).',
+      ].join('\n'),
+      { parse_mode: 'HTML', reply_markup: methodKb }
+    );
+
+    const choiceCtx = await conversation.waitForCallbackQuery([
+      'hh_login:otp',
+      'hh_login:cookie',
+      'hh_login:cancel',
+    ]);
+    await choiceCtx.answerCallbackQuery();
+    const choice = choiceCtx.callbackQuery.data;
+
+    if (choice === 'hh_login:cancel') {
+      await ctx.reply('Вход в HH.ru отменен.');
+      await showMainMenu();
+      return;
+    }
+
+    if (choice === 'hh_login:cookie') {
+      await ctx.reply(
+        [
+          '🍪 <b>Вход через Cookie (hhtoken)</b>',
+          '',
+          '1. Откройте <code>hh.ru</code> в вашем браузере (вы должны быть авторизованы).',
+          '2. Скопируйте значение cookie <code>hhtoken</code> (DevTools → Application → Cookies → hh.ru → hhtoken) или всю строку <code>Cookie</code> / JSON.',
+          '3. Отправьте сюда одним сообщением (бот сразу удалит его из чата).',
+          '',
+          'Для отмены отправьте <code>-</code>.',
+        ].join('\n'),
+        { parse_mode: 'HTML' }
+      );
+
+      const cookieMsg = await conversation.waitFor('message:text');
+      const rawCookie = cookieMsg.message.text.trim();
+      await cookieMsg.deleteMessage().catch(() => undefined);
+
+      if (rawCookie === '-' || rawCookie.toLowerCase() === 'cancel') {
+        await ctx.reply('Вход по cookie отменен.');
+        await showMainMenu();
+        return;
+      }
+
+      await ctx.reply('⏳ Проверяю сессию HH.ru по переданным cookies...');
+      const res = await conversation.external(() => hhHybrid.loginWithCookie!(rawCookie));
+      if (res.error || !res.data) {
+        await ctx.reply(`❌ Ошибка входа по cookie: ${escapeHtml(res.error ?? 'не удалось подтвердить сессию')}`, {
+          parse_mode: 'HTML',
+        });
+        await showMainMenu();
+        return;
+      }
+
+      await ctx.reply(
+        `✅ <b>Вход в HH.ru выполнен!</b>\nАктивное резюме: <b>${escapeHtml(res.data.hhResumeTitle)}</b>`,
+        { parse_mode: 'HTML' }
+      );
+      await showMainMenu();
+      return;
+    }
+
+    await ctx.reply(
+      '📱 Введите <b>телефон</b> (например, <code>+79991234567</code>) или <b>email</b> от вашего аккаунта HH.ru (или <code>-</code> для отмены):',
+      { parse_mode: 'HTML' }
+    );
+
+    const credMsg = await conversation.waitFor('message:text');
+    const credential = credMsg.message.text.trim();
+    if (credential === '-' || credential.toLowerCase() === 'cancel') {
+      await ctx.reply('Вход в HH.ru отменен.');
+      await showMainMenu();
+      return;
+    }
+
+    await ctx.reply('⏳ Отправляю запрос кода подтверждения в HH.ru...');
+    const startRes = await conversation.external(() => hhHybrid.startHeadlessOtpLogin!(credential));
+    if (startRes.error || !startRes.data) {
+      if (startRes.error === 'CAPTCHA_REQUIRED') {
+        await ctx.reply(
+          '🤖 HH.ru запросил проверку на робота при входе.\n\nНажмите <b>🔑 Войти в HH.ru</b> повторно и выберите способ <b>🍪 Вставить Cookie (hhtoken)</b>.',
+          { parse_mode: 'HTML' }
+        );
+      } else {
+        await ctx.reply(`❌ ${escapeHtml(startRes.error ?? 'Не удалось запросить код подтверждения')}`, {
+          parse_mode: 'HTML',
+        });
+      }
+      await showMainMenu();
+      return;
+    }
+
+    const channelLabel = startRes.data.method === 'email' ? 'почту' : 'телефон (SMS)';
+    await ctx.reply(
+      `✉️ Код подтверждения отправлен на ${channelLabel}.\n\nВведите полученный код из HH.ru (или <code>-</code> для отмены):`,
+      { parse_mode: 'HTML' }
+    );
+
+    const codeMsg = await conversation.waitFor('message:text');
+    const otpCode = codeMsg.message.text.trim();
+    await codeMsg.deleteMessage().catch(() => undefined);
+
+    if (otpCode === '-' || otpCode.toLowerCase() === 'cancel') {
+      await conversation.external(() => hhHybrid.cancelHeadlessOtpLogin?.() ?? Promise.resolve());
+      await ctx.reply('Вход в HH.ru отменен.');
+      await showMainMenu();
+      return;
+    }
+
+    await ctx.reply('⏳ Проверяю код и сохраняю сессию HH.ru...');
+    const submitRes = await conversation.external(() => hhHybrid.submitHeadlessOtpCode!(otpCode));
+    if (submitRes.error || !submitRes.data) {
+      await conversation.external(() => hhHybrid.cancelHeadlessOtpLogin?.() ?? Promise.resolve());
+      if (submitRes.error === 'CAPTCHA_REQUIRED') {
+        await ctx.reply(
+          '🤖 HH.ru запросил проверку на робота после ввода кода.\n\nИспользуйте вход через <b>🍪 Cookie (hhtoken)</b>.',
+          { parse_mode: 'HTML' }
+        );
+      } else {
+        await ctx.reply(`❌ ${escapeHtml(submitRes.error ?? 'Не удалось подтвердить код HH.ru')}`, {
+          parse_mode: 'HTML',
+        });
+      }
+      await showMainMenu();
+      return;
+    }
+
+    await ctx.reply(
+      `✅ <b>Вход в HH.ru выполнен!</b>\nАктивное резюме: <b>${escapeHtml(submitRes.data.hhResumeTitle)}</b>`,
+      { parse_mode: 'HTML' }
+    );
+    await showMainMenu();
+  };
+}
+
 export function registerWizardConversations(bot: Bot<BotContext>, deps: WizardDeps): void {
+  bot.use(createConversation(createHhLoginConversation(deps), { id: 'hhLoginWizard' }));
   bot.use(createConversation(createUploadResumeConversation(deps), { id: 'uploadResumeWizard' }));
   bot.use(createConversation(createSearchFiltersConversation(deps), { id: 'searchFiltersWizard' }));
   bot.use(createConversation(createDailyLimitConversation(deps), { id: 'dailyLimitWizard' }));

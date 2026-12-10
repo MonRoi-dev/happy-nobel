@@ -10,6 +10,10 @@ import {
   waitForCaptchaSessionClosed,
 } from './hh-captcha.detector.ts';
 import {
+  HeadlessHhOtpLoginManager,
+  parseHhCookiesInput,
+} from './hh-headless-login.helper.ts';
+import {
   buildHhSearchVacanciesUrl,
   HhVacancyFullResponseSchema,
   HhVacancySearchResponseSchema,
@@ -55,6 +59,18 @@ export interface ScrapedVacancyDetailsResult {
 
 export interface PlaywrightBrowserDriver {
   loginAndScrapeResume(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  startHeadlessOtpLogin?(
+    sessionDir: string,
+    credential: string
+  ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>>;
+  submitHeadlessOtpCode?(
+    code: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
+  cancelHeadlessOtpLogin?(): Promise<void>;
+  loginWithCookie?(
+    sessionDir: string,
+    rawCookieInput: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   verifySessionAndScrapeResume?(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   notifyLoginConfirmed?(): void;
   searchVacanciesInBrowser(
@@ -69,6 +85,18 @@ export interface PlaywrightBrowserDriver {
   scrapeNegotiationsInBrowser(sessionDir: string): Promise<SafeResult<ScrapedNegotiationItem[]>>;
   bumpResumeInBrowser(sessionDir: string): Promise<SafeResult<'bumped' | 'not_ready'>>;
   closeWarmSession?(): Promise<void>;
+}
+
+export function isHhLoginPageContent(text: string): boolean {
+  const normalized = text.replace(/\u00A0/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!normalized) {
+    return true;
+  }
+  const hasLoginFormMarkers =
+    /войти\s+с\s+паролем/i.test(normalized) ||
+    (/войти\s+с\s+помощью/i.test(normalized) && /обязательное\s+поле/i.test(normalized));
+  const hasResumeMarkers = /опыт\s+работы|ключевые\s+навыки|обо\s+мне|образование/i.test(normalized);
+  return hasLoginFormMarkers && !hasResumeMarkers;
 }
 
 async function scrapeResumeFromResumesPage(
@@ -117,6 +145,7 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
   private warmClosingPromise: Promise<void> | null = null;
 
   private loginConfirmedResolver: (() => void) | null = null;
+  private readonly headlessOtpManager = new HeadlessHhOtpLoginManager();
 
   constructor(
     webBaseUrlOrOptions?: string | WarmBrowserSessionOptions,
@@ -292,6 +321,10 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
       await page.waitForTimeout(2000);
 
       const scraped = await scrapeResumeFromResumesPage(page, this.webBaseUrl);
+      if (isHhLoginPageContent(scraped.resumeRawText)) {
+        logger.warn('На странице резюме обнаружена форма входа HH.ru — отмена перезаписи резюме.');
+        return { data: null, error: 'HH_SESSION_NOT_LOGGED_IN' };
+      }
       logger.info(`Профиль резюме успешно считан: "${scraped.hhResumeTitle}" (${scraped.resumeRawText.length} симв.).`);
 
       return {
@@ -334,6 +367,97 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
     }
   }
 
+  public async startHeadlessOtpLogin(
+    sessionDir: string,
+    credential: string
+  ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>> {
+    await this.closeWarmSession();
+    if (this.warmClosingPromise) {
+      await this.warmClosingPromise;
+    }
+    await waitForCaptchaSessionClosed();
+    return this.headlessOtpManager.startOtpLogin({
+      sessionDir,
+      webBaseUrl: this.webBaseUrl,
+      credential,
+      launchPersistentContext: (dir, opts) => this.launchPersistentContext(dir, opts),
+    });
+  }
+
+  public async submitHeadlessOtpCode(
+    code: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+    return this.headlessOtpManager.submitOtpCode({
+      code,
+      webBaseUrl: this.webBaseUrl,
+      scrapeResume: scrapeResumeFromResumesPage,
+      isLoginPage: isHhLoginPageContent,
+    });
+  }
+
+  public async cancelHeadlessOtpLogin(): Promise<void> {
+    await this.headlessOtpManager.cancel();
+  }
+
+  public async loginWithCookie(
+    sessionDir: string,
+    rawCookieInput: string
+  ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+    const cookies = parseHhCookiesInput(rawCookieInput);
+    if (cookies.length === 0) {
+      return {
+        data: null,
+        error: 'Не найден токен hhtoken. Вставьте значение cookie hhtoken, строку Cookie или JSON из браузера.',
+      };
+    }
+
+    await this.headlessOtpManager.cancel();
+    await this.closeWarmSession();
+    if (this.warmClosingPromise) {
+      await this.warmClosingPromise;
+    }
+    await waitForCaptchaSessionClosed();
+
+    let context: BrowserContext | null = null;
+    try {
+      context = await this.launchPersistentContext(sessionDir, {
+        headless: true,
+        viewport: { width: 1280, height: 840 },
+      });
+      await context.addCookies(cookies);
+      const page = context.pages()[0] ?? (await context.newPage());
+      await page.goto(`${this.webBaseUrl}/applicant/resumes`, { waitUntil: 'domcontentloaded' });
+      await page.waitForTimeout(2000);
+
+      const url = page.url();
+      if (url.includes('/account/login') || url.includes('/account/signup')) {
+        await context.close().catch(() => undefined);
+        return { data: null, error: 'HH_SESSION_NOT_LOGGED_IN' };
+      }
+
+      const scraped = await scrapeResumeFromResumesPage(page, this.webBaseUrl);
+      await page.waitForTimeout(500);
+      await context.close();
+      context = null;
+
+      if (isHhLoginPageContent(scraped.resumeRawText)) {
+        logger.warn('Сессия по cookie не авторизована: на странице обнаружена форма входа.');
+        return { data: null, error: 'HH_SESSION_NOT_LOGGED_IN' };
+      }
+
+      logger.info(`Вход в HH.ru по cookie подтвержден: "${scraped.hhResumeTitle}" (${scraped.resumeRawText.length} симв.).`);
+      return { data: scraped, error: null };
+    } catch (err) {
+      if (context) {
+        await context.close().catch(() => undefined);
+      }
+      return {
+        data: null,
+        error: err instanceof Error ? err.message : 'Не удалось сохранить cookies HH.ru',
+      };
+    }
+  }
+
   public async verifySessionAndScrapeResume(
     sessionDir: string
   ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
@@ -355,6 +479,10 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
       }
 
       const scraped = await scrapeResumeFromResumesPage(page, this.webBaseUrl);
+      if (isHhLoginPageContent(scraped.resumeRawText)) {
+        logger.warn('Сессия HH.ru не авторизована: на странице обнаружена форма входа вместо резюме.');
+        return { data: null, error: 'HH_SESSION_NOT_LOGGED_IN' };
+      }
       logger.info(`Сессия HH.ru подтверждена: "${scraped.hhResumeTitle}" (${scraped.resumeRawText.length} симв.).`);
       return {
         data: scraped,

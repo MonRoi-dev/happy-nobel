@@ -3,10 +3,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createLogger } from '../../utils/logger.ts';
 import type { GamingMode, IConfigStore, SafeResult } from '../config-store/index.ts';
+import { resolveEffectiveLlmConfig } from './openai-compat.client.ts';
 
 const logger = createLogger('GamingMode');
 
-export type LlmProviderType = 'gpu' | 'npu';
+export type LlmProviderType = 'gpu' | 'npu' | 'cloud';
 
 export type GamingRoutingReason =
   | 'manual_on'
@@ -14,7 +15,8 @@ export type GamingRoutingReason =
   | 'gpu_busy_auto'
   | 'gpu_cooldown_auto'
   | 'gpu_idle_auto'
-  | 'npu_offline_fallback';
+  | 'npu_offline_fallback'
+  | 'cloud_api';
 
 export interface GpuTelemetryPayload {
   readonly gpu3dLoadPct: number;
@@ -105,6 +107,12 @@ export class GamingModeService implements IGamingModeService {
   }
 
   public async start(): Promise<SafeResult<boolean>> {
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+    if (effective.isOpenAiCompat) {
+      logger.info(`Используется облачный LLM API (${effective.baseUrl}, модель: ${effective.model}). Запуск локального NPU демона пропущен.`);
+      return { data: true, error: null };
+    }
+
     const npuBaseUrl = this.getNpuBaseUrl();
     const probe = await this.probeGpuTelemetry(npuBaseUrl);
     if (probe.online && probe.npuReady) {
@@ -213,6 +221,25 @@ export class GamingModeService implements IGamingModeService {
   }
 
   public async resolveRoutingTarget(): Promise<SafeResult<LlmRoutingTarget>> {
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+    if (effective.isOpenAiCompat) {
+      this.lastActiveProvider = 'cloud';
+      this.lastGpuBusyAt = null;
+      return {
+        data: {
+          provider: 'cloud',
+          baseUrl: effective.baseUrl,
+          model: effective.model,
+          numCtx: GPU_DEFAULT_CTX,
+          reason: 'cloud_api',
+          gpu3dLoadPct: 0,
+          vramUsedMb: 0,
+          npuReady: false,
+        },
+        error: null,
+      };
+    }
+
     const mode = this.getConfiguredGamingMode();
     const gpuBaseUrl = this.getGpuBaseUrl();
     const gpuModel = this.getGpuModelName();

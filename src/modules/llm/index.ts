@@ -47,3 +47,19 @@ export {
   type LlmProviderType,
   type LlmRoutingTarget,
 } from './gaming-mode.service.ts';
+
+export {
+  DEFAULT_NVIDIA_BASE_URL,
+  DEFAULT_NVIDIA_MODEL,
+  buildChatCompletionsUrl,
+  buildModelsUrl,
+  fetchOpenAiModels,
+  isOpenAiCompatibleEndpoint,
+  requestOpenAiChatCompletion,
+  resolveEffectiveLlmConfig,
+  resolveLlmApiKey,
+  type EffectiveLlmConfig,
+  type OpenAiChatCompletionParams,
+  type OpenAiChatMessage,
+  type OpenAiModelItem,
+} from './openai-compat.client.ts';

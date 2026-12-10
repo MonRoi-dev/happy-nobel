@@ -225,4 +225,34 @@ describe('Task 4: ExternalFormApplierService (Playwright ATS Form Filler)', () =
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('aborts hung external form pages when operationTimeoutMs expires', async () => {
+    const applier = new ExternalFormApplierService({
+      operationTimeoutMs: 50,
+      withPage: async () => new Promise<never>(() => {}),
+    });
+
+    const res = await applier.applyToExternalForm({
+      targetUrl: 'https://career.rvision.ru/',
+      channelPostText: 'Senior Node.js Developer',
+      positionTitle: 'Senior Node.js Developer',
+      companyName: 'R-Vision',
+      applicantProfile: {
+        applicantName: 'Alexey Ivanov',
+        applicantEmail: 'alexey@example.com',
+        applicantPhone: '+79991112233',
+        applicantTelegram: '@alexey_node',
+        resumeRawText: 'Node.js TypeScript',
+        resumePdfPath: null,
+      },
+      minMatchScore: 70,
+      evaluateVacancyFn: async () => ({
+        data: { matchScore: 90, reasoning: 'Fit', coverLetter: 'Hi' },
+        error: null,
+      }),
+    });
+
+    assert.equal(res.data, null);
+    assert.match(res.error ?? '', /timed out after 50ms/i);
+  });
 });

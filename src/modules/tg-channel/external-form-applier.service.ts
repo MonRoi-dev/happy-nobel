@@ -66,6 +66,7 @@ export interface ExternalFormApplierOptions {
   readonly withPage?: <T>(fn: (page: Page) => Promise<T>) => Promise<T>;
   readonly snapshotsDir?: string;
   readonly navigationTimeoutMs?: number;
+  readonly operationTimeoutMs?: number;
 }
 
 const EXTERNAL_CAPTCHA_SELECTORS = [
@@ -137,30 +138,85 @@ export class ExternalFormApplierService implements IExternalFormApplierService {
   private readonly customWithPage?: <T>(fn: (page: Page) => Promise<T>) => Promise<T>;
   private readonly snapshotsDir: string;
   private readonly navigationTimeoutMs: number;
+  private readonly operationTimeoutMs: number;
 
   constructor(options?: ExternalFormApplierOptions) {
     this.customWithPage = options?.withPage;
     this.snapshotsDir = options?.snapshotsDir ?? path.resolve(process.cwd(), 'logs', 'snapshots');
     this.navigationTimeoutMs = options?.navigationTimeoutMs ?? 30_000;
+    this.operationTimeoutMs = options?.operationTimeoutMs ?? 90_000;
+  }
+
+  private async runWithTimeout<T>(work: Promise<T>, onTimeout?: () => void): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        onTimeout?.();
+        reject(new Error(`External form operation timed out after ${this.operationTimeoutMs}ms`));
+      }, this.operationTimeoutMs);
+    });
+    try {
+      return await Promise.race([work, timeoutPromise]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private async closeBrowserSafely(browser: Browser | null): Promise<void> {
+    if (!browser) {
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        browser.close().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 5_000);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   private async runWithPage<T>(fn: (page: Page) => Promise<T>): Promise<T> {
     if (this.customWithPage) {
-      return this.customWithPage(fn);
+      return this.runWithTimeout(this.customWithPage(fn));
     }
 
     let browser: Browser | null = null;
     try {
-      browser = await chromium.launch({ headless: true });
+      browser = await chromium.launch({
+        headless: true,
+        args: [
+          '--disable-gpu',
+          '--disable-software-rasterizer',
+          '--disable-dev-shm-usage',
+          '--disable-webgl',
+          '--disable-webgl2',
+          '--no-sandbox',
+        ],
+      });
       const context = await browser.newContext({
         viewport: { width: 1280, height: 900 },
       });
       const page = await context.newPage();
-      return await fn(page);
-    } finally {
-      if (browser) {
-        await browser.close().catch(() => undefined);
+      if (typeof page.setDefaultTimeout === 'function') {
+        page.setDefaultTimeout(10_000);
       }
+      if (typeof page.setDefaultNavigationTimeout === 'function') {
+        page.setDefaultNavigationTimeout(this.navigationTimeoutMs);
+      }
+      const activeBrowser = browser;
+      return await this.runWithTimeout(fn(page), () => {
+        void this.closeBrowserSafely(activeBrowser);
+      });
+    } finally {
+      await this.closeBrowserSafely(browser);
     }
   }
 

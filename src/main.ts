@@ -1,5 +1,7 @@
+import path from 'node:path';
 import { stdin as input, stdout as output } from 'node:process';
 import { createInterface } from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
 import { InputFile } from 'grammy';
 import { eq } from 'drizzle-orm';
 import { createDatabaseContext, type DatabaseContext } from './db/index.ts';
@@ -492,7 +494,7 @@ export async function bootstrapApplication(
 
 const isMainModule =
   process.argv[1] !== undefined &&
-  import.meta.url.endsWith(process.argv[1].replace(/\\/g, '/'));
+  path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 
 if (isMainModule) {
   process.on('unhandledRejection', (reason) => {

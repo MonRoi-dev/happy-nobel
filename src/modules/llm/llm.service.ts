@@ -4,6 +4,13 @@ import { createLogger } from '../../utils/logger.ts';
 import type { GamingMode, IConfigStore, SafeResult } from '../config-store/index.ts';
 import type { IGamingModeService, LlmProviderType } from './gaming-mode.service.ts';
 import { stripMarkdownFences } from './llm-reply.service.ts';
+import {
+  fetchOpenAiModels,
+  isOpenAiCompatibleEndpoint,
+  requestOpenAiChatCompletion,
+  resolveEffectiveLlmConfig,
+  resolveLlmApiKey,
+} from './openai-compat.client.ts';
 
 const logger = createLogger('LLM');
 
@@ -523,9 +530,37 @@ export class LlmService implements ILlmService {
   ): Promise<SafeResult<string>> {
     return this.runWithChatLock(async () => {
       const isNpu = activeTarget.provider === 'npu';
+      const apiKey = resolveLlmApiKey(this.configStore);
+      const isCloud =
+        !this.customClient &&
+        (activeTarget.provider === 'cloud' || isOpenAiCompatibleEndpoint(activeTarget.baseUrl, apiKey));
       const timeoutMs = this.options?.requestTimeoutMs ?? (isNpu ? 90_000 : 180_000);
-      const client = this.resolveClient(activeTarget.baseUrl, timeoutMs);
       const req = buildRequest(isNpu);
+
+      if (isCloud) {
+        try {
+          const content = await withTimeout(
+            requestOpenAiChatCompletion({
+              baseUrl: activeTarget.baseUrl,
+              apiKey,
+              model: activeTarget.model,
+              messages: req.messages,
+              temperature: req.temperature,
+              jsonMode: req.format !== undefined,
+              enableThinking: false,
+              timeoutMs,
+              fetchFn: this.options?.fetch ?? fetch,
+            }),
+            timeoutMs
+          );
+          return { data: content, error: null };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Cloud LLM API request failed';
+          return { data: null, error: msg };
+        }
+      }
+
+      const client = this.resolveClient(activeTarget.baseUrl, timeoutMs);
 
       try {
         const response = await withTimeout(
@@ -622,8 +657,69 @@ export class LlmService implements ILlmService {
       typeof this.configStore.getGamingMode === 'function'
         ? (this.configStore.getGamingMode().data ?? 'auto')
         : 'auto';
-    const client = this.resolveClient(baseUrl);
+    const apiKey = resolveLlmApiKey(this.configStore);
+    const isCloud =
+      !this.customClient &&
+      (provider === 'cloud' || isOpenAiCompatibleEndpoint(baseUrl, apiKey));
     const startTime = performance.now();
+
+    if (isCloud) {
+      try {
+        const installedModels = await fetchOpenAiModels({
+          baseUrl,
+          apiKey,
+          timeoutMs: 5000,
+          fetchFn: this.options?.fetch ?? fetch,
+        });
+        const pingMs = Math.round(performance.now() - startTime);
+        const isInstalled =
+          installedModels.length === 0 ||
+          installedModels.some((m) => matchesModelName(configuredModel, m.name));
+        return {
+          data: {
+            isOnline: true,
+            baseUrl,
+            configuredModel,
+            isConfiguredModelInstalled: isInstalled,
+            isConfiguredModelLoaded: isInstalled,
+            pingMs,
+            installedModels,
+            activeModels: isInstalled ? [{ name: configuredModel }] : [],
+            gamingMode,
+            activeProvider: 'cloud',
+            gpu3dLoadPct: 0,
+            vramUsedMb: 0,
+            npuReady: false,
+            error: null,
+          },
+          error: null,
+        };
+      } catch (err) {
+        const pingMs = Math.round(performance.now() - startTime);
+        const message = err instanceof Error ? err.message : 'Cloud LLM connection error';
+        return {
+          data: {
+            isOnline: false,
+            baseUrl,
+            configuredModel,
+            isConfiguredModelInstalled: false,
+            isConfiguredModelLoaded: false,
+            pingMs,
+            installedModels: [],
+            activeModels: [],
+            gamingMode,
+            activeProvider: 'cloud',
+            gpu3dLoadPct: 0,
+            vramUsedMb: 0,
+            npuReady: false,
+            error: message,
+          },
+          error: null,
+        };
+      }
+    }
+
+    const client = this.resolveClient(baseUrl);
 
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -713,6 +809,22 @@ export class LlmService implements ILlmService {
       };
     }
 
+    const apiKey = resolveLlmApiKey(this.configStore);
+    if (!this.customClient && isOpenAiCompatibleEndpoint(runtimeConfig.data.baseUrl, apiKey)) {
+      try {
+        const models = await fetchOpenAiModels({
+          baseUrl: runtimeConfig.data.baseUrl,
+          apiKey,
+          timeoutMs: 5000,
+          fetchFn: this.options?.fetch ?? fetch,
+        });
+        return { data: models, error: null };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : 'Failed to list Cloud LLM models';
+        return { data: null, error: message };
+      }
+    }
+
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
     try {
       const client = this.resolveClient(runtimeConfig.data.baseUrl);
@@ -744,6 +856,13 @@ export class LlmService implements ILlmService {
       return { data: null, error: runtimeConfig.error ?? 'Failed to resolve LLM configuration' };
     }
     const target = runtimeConfig.data;
+    const apiKey = resolveLlmApiKey(this.configStore);
+    if (
+      !this.customClient &&
+      (target.provider === 'cloud' || isOpenAiCompatibleEndpoint(target.baseUrl, apiKey))
+    ) {
+      return { data: true, error: null };
+    }
     return this.runWithChatLock(async () => {
       try {
         const url = `${target.baseUrl.replace(/\/+$/, '')}/api/generate`;
@@ -828,9 +947,11 @@ export class LlmService implements ILlmService {
       return { data: null, error: fallback.error ?? 'Failed to resolve LLM configuration' };
     }
 
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+
     return {
       data: {
-        provider: 'gpu',
+        provider: effective.isOpenAiCompat ? 'cloud' : 'gpu',
         baseUrl: fallback.data.baseUrl,
         model: fallback.data.model,
         numCtx: 65536,
@@ -853,10 +974,11 @@ export class LlmService implements ILlmService {
       return { data: null, error: modelResult.error };
     }
 
+    const effective = resolveEffectiveLlmConfig(this.configStore);
     return {
       data: {
-        baseUrl: baseUrlResult.data ?? 'http://127.0.0.1:11434',
-        model: modelResult.data ?? 'gemma4:64k',
+        baseUrl: effective.baseUrl,
+        model: effective.model,
       },
       error: null,
     };
