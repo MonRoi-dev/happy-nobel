@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Подтвердите, что вы не робот</title></head>
+<body>
+  <main class="hhcaptcha">
+    <h1>Пройдите капчу</h1>
+    <form action="/account/captcha" method="post">
+      <img class="captcha-img" data-qa="account-captcha-picture" src="/captcha/image?key=abc" alt="captcha">
+      <input type="text" data-qa="account-captcha-input" name="captcha" placeholder="Текст с картинки">
+      <button type="submit" data-qa="account-captcha-submit">Отправить</button>
+    </form>
+  </main>
+</body>
+</html>
