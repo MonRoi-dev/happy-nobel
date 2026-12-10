@@ -63,7 +63,7 @@ restart_service() {
 }
 
 wait_for_health() {
-  local attempts=20
+  local attempts="${HEALTH_WAIT_ATTEMPTS:-45}"
   for ((i=1; i<=attempts; i++)); do
     if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
       return 0
@@ -253,7 +253,7 @@ if [[ -f "$REQ_FILE" ]]; then
   NEW_REQ_HASH=$(sha256sum "$REQ_FILE" | awk '{print $1}')
   if [[ ! -d "$VENV_DIR" || "$NEW_REQ_HASH" != "$PREV_REQ_HASH" ]]; then
     echo "[deploy] Syncing Python venv at $VENV_DIR..."
-    python3 -m venv "$VENV_DIR" || rollback "python venv failed"
+    python3 -m venv "$VENV_DIR" || rollback "python3-venv failed (install: sudo apt install python3-venv)"
     "$VENV_DIR/bin/pip" install --no-input -r "$REQ_FILE" || rollback "pip install failed"
   else
     echo "[deploy] Python requirements unchanged, skipping pip install."

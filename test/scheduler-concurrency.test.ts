@@ -363,4 +363,88 @@ test('toggle off then on during in-flight evaluation resets stopRequested and co
   }
 });
 
+test('scheduler.start() returns immediately without blocking on slow warmup tasks', async () => {
+  const { db, sqlite } = createTestDatabase();
+  const pendingResolvers: Array<() => void> = [];
+  const makeDeferredWait = () =>
+    new Promise<void>((resolve) => {
+      pendingResolvers.push(resolve);
+    });
+
+  let scheduler: SchedulerService | null = null;
+  try {
+    const configStore = new ConfigStoreService(db);
+    configStore.ensureDefaults();
+    configStore.set('AUTO_APPLY_ENABLED', 'false');
+    configStore.set('HH_IS_LOGGED_IN', 'true');
+
+    let warmupCalled = 0;
+    const hhHybrid = {
+      loginInteractive: async () => ({ data: { hhResumeTitle: 'Dev', resumeRawText: 'Text' }, error: null }),
+      searchVacancies: async () => ({ data: { items: [], found: 0, pages: 0, page: 0, per_page: 20 }, error: null }),
+      getVacancyDetails: async () => ({ data: null, error: 'unused' }),
+      applyToVacancy: async () => ({ data: true, error: null }),
+      syncNegotiations: async () => {
+        warmupCalled += 1;
+        await makeDeferredWait();
+        return { data: { checkedCount: 0, updatedCount: 0, updatedRecords: [] }, error: null };
+      },
+      bumpResume: async () => {
+        warmupCalled += 1;
+        await makeDeferredWait();
+        return { data: 'not_ready' as const, error: null };
+      },
+    };
+
+    const llm = {
+      generateCoverLetter: async () => ({ data: 'Letter', error: null }),
+      evaluateVacancy: async () => ({ data: { matchScore: 80, reasoning: 'ok', coverLetter: 'Letter' }, error: null }),
+      answerEmployerQuestions: async () => ({ data: [], error: null }),
+      checkHealth: async () => {
+        warmupCalled += 1;
+        await makeDeferredWait();
+        return { data: { model: 'gemma4:64k', baseUrl: 'http://127.0.0.1:11434' }, error: null };
+      },
+      inspectStatus: async () => ({
+        data: {
+          isOnline: true,
+          pingMs: 10,
+          configuredModel: 'gemma4:64k',
+          isConfiguredModelInstalled: true,
+          isConfiguredModelLoaded: true,
+          installedModels: [],
+          activeModels: [],
+          baseUrl: 'http://127.0.0.1:11434',
+          error: null,
+        },
+        error: null,
+      }),
+    };
+
+    const botService = new TelegramBotService(
+      '123456789:ABCDEF12345678901234567890123456789',
+      configStore,
+      db,
+      hhHybrid,
+      llm
+    );
+
+    scheduler = new SchedulerService(configStore, db, hhHybrid, llm, botService);
+
+    const startedAt = Date.now();
+    await scheduler.start();
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.ok(elapsedMs < 300, `Expected scheduler.start() to resolve quickly, took ${elapsedMs}ms`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(warmupCalled >= 1, 'Expected initial warmup to begin asynchronously after start()');
+  } finally {
+    scheduler?.stop();
+    for (const resolve of pendingResolvers) resolve();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    sqlite.close();
+  }
+});
+
+
 

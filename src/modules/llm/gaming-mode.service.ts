@@ -151,7 +151,7 @@ export class GamingModeService implements IGamingModeService {
               windowsHide: true,
             }
           );
-        } else {
+        } else if (fs.existsSync('/mnt/c')) {
           const cmdLine = `cd /d ${this.windowsModelDirWin} && ${this.windowsPythonExeWin} npu_worker.py --port ${port} --model-dir ${this.windowsModelDirWin}`;
           this.daemonProcess = spawn('cmd.exe', ['/c', cmdLine], {
             cwd: '/mnt/c',
@@ -159,8 +159,16 @@ export class GamingModeService implements IGamingModeService {
             detached: true,
             windowsHide: true,
           });
+        } else {
+          logger.info('Не WSL-окружение (/mnt/c отсутствует), запуск локального Windows NPU демона пропущен.');
+          return { data: false, error: null };
         }
         this.daemonProcess.unref();
+
+        this.daemonProcess.on('error', (err) => {
+          logger.warn(`Ошибка запуска процесса Windows NPU демона: ${err.message}`);
+          this.daemonProcess = null;
+        });
 
         this.daemonProcess.on('exit', (code) => {
           logger.info(`Процесс Windows NPU демона завершился (код: ${code ?? 'unknown'})`);

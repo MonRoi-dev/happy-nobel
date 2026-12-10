@@ -214,10 +214,6 @@ export class SchedulerService implements ISchedulerService {
         : `Запуск планировщика (автоотклики: "${this.autoApplyCronPattern}", синхронизация статусов: "${this.syncNegotiationsCronPattern}", автоподнятие: "${this.autoBumpCronPattern}")...`
     );
 
-    await this.checkLlmAvailabilityAndNotify();
-    await this.runNegotiationsSyncAndNotify();
-    await this.runAutoBumpResume();
-
     this.llmHealthJob = new Cron('*/5 * * * *', { protect: true }, async () => {
       await this.checkLlmAvailabilityAndNotify();
     });
@@ -267,17 +263,35 @@ export class SchedulerService implements ISchedulerService {
       });
     }
 
-    void this.runUnreadMessagesSync();
-
     if (this.isAutoApplyEnabled()) {
       logger.info('Автоотклики включены (AUTO_APPLY_ENABLED=true). Запуск рабочего цикла...');
-      if (useSniper) {
-        void this.runSniperDiscoveryCycle();
-      } else {
-        void this.runAutoApplyCycle();
-      }
     } else {
       logger.info('Автоотклики сейчас остановлены (AUTO_APPLY_ENABLED=false). Включите их в меню бота.');
+    }
+
+    void this.runInitialWarmup(useSniper);
+  }
+
+  private async runInitialWarmup(useSniper: boolean): Promise<void> {
+    try {
+      if (this.stopRequested) return;
+      await this.checkLlmAvailabilityAndNotify();
+      if (this.stopRequested) return;
+      await this.runNegotiationsSyncAndNotify();
+      if (this.stopRequested) return;
+      await this.runAutoBumpResume();
+      if (this.stopRequested) return;
+      await this.runUnreadMessagesSync();
+      if (this.stopRequested) return;
+      if (this.isAutoApplyEnabled()) {
+        if (useSniper) {
+          await this.runSniperDiscoveryCycle();
+        } else {
+          await this.runAutoApplyCycle();
+        }
+      }
+    } catch (err) {
+      logger.warn(`Ошибка при начальной прогревке планировщика: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
