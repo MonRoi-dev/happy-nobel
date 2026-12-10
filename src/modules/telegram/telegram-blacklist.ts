@@ -12,6 +12,7 @@ export const BOT_MENU_COMMANDS: readonly BotCommand[] = [
   { command: 'resume', description: '📄 Загрузить резюме (PDF / текст)' },
   { command: 'limit', description: '🎯 Изменить дневной лимит откликов' },
   { command: 'llm', description: '🧠 Управление моделью LLM' },
+  { command: 'health', description: '🩺 Здоровье сервера (CPU, RAM, eMMC)' },
   { command: 'logs', description: '🪵 Последние ошибки (JSONL)' },
   { command: 'export', description: '📊 Скачать отчет (Excel)' },
   { command: 'start', description: '🔑 Перезапуск / Вход в HH.ru' },

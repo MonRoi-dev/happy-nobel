@@ -550,7 +550,8 @@ test('TelegramBotService syncBotCommandMenu registers BOT_MENU_COMMANDS and pins
 
   const setCommandsCall = apiCalls.find((c) => c.method === 'setMyCommands');
   assert.ok(setCommandsCall);
-  assert.equal(BOT_MENU_COMMANDS.length, 11);
+  assert.equal(BOT_MENU_COMMANDS.length, 12);
+  assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'health'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'status'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'logs'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'menu'));

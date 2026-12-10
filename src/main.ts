@@ -18,6 +18,7 @@ import {
   GoogleSheetsExporterService,
   type IReportExporter,
 } from './modules/exporter/index.ts';
+import { HealthServerService, type IHealthServerService } from './modules/health/index.ts';
 import {
   HhBrowserCaptchaService,
   HhHybridService,
@@ -75,6 +76,7 @@ export interface ApplicationContainer {
   readonly contactExtractor: ContactExtractorService;
   readonly tgChannelScraper?: ITgChannelScraperService;
   readonly externalFormApplier?: IExternalFormApplierService;
+  readonly healthServer?: IHealthServerService;
 }
 
 export interface CliPromptAdapter {
@@ -257,6 +259,12 @@ export async function createApplicationContainer(
     },
   });
 
+  const healthServer = new HealthServerService({
+    dbContext,
+    configStore,
+    isAwaitingCaptcha: () => captchaService.isAwaitingCaptcha(),
+  });
+
   const telegramBot = new TelegramBotService(
     credentialsResult.data.botToken,
     configStore,
@@ -268,6 +276,7 @@ export async function createApplicationContainer(
       llmReply,
       captchaService,
       gamingModeService: gamingMode,
+      healthService: healthServer,
       onExportRequested: async (ctx) => {
         const exportResult = await excelExporter.exportApplicationsReport();
         if (exportResult.error || !exportResult.data) {
@@ -407,6 +416,7 @@ export async function createApplicationContainer(
       contactExtractor,
       tgChannelScraper,
       externalFormApplier,
+      healthServer,
     },
     error: null,
   };
@@ -420,7 +430,8 @@ export async function bootstrapApplication(
     return { data: null, error: containerResult.error ?? 'Failed to initialize application' };
   }
 
-  const { dbContext, configStore, telegramBot, scheduler, queueWorker, gamingMode, hhHybrid } = containerResult.data;
+  const { dbContext, configStore, telegramBot, scheduler, queueWorker, gamingMode, hhHybrid, healthServer } =
+    containerResult.data;
   const creds = configStore.getBootstrapCredentials();
 
   let isShuttingDown = false;
@@ -430,6 +441,12 @@ export async function bootstrapApplication(
     }
     isShuttingDown = true;
     logger.info(`Получен сигнал ${signal}. Корректное завершение работы...`);
+
+    try {
+      await healthServer?.stop();
+    } catch (err) {
+      logger.error('Ошибка при остановке HTTP health-сервера', err);
+    }
 
     try {
       await queueWorker.stop();
@@ -479,6 +496,7 @@ export async function bootstrapApplication(
   });
 
   try {
+    await healthServer?.start();
     await gamingMode?.start();
     queueWorker.start();
     await telegramBot.start();

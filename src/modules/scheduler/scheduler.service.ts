@@ -1,6 +1,7 @@
 import { createHash, randomInt } from 'node:crypto';
 import { Cron } from 'croner';
 import { eq, inArray } from 'drizzle-orm';
+import { pruneOldPlaywrightSnapshots } from '../health/index.ts';
 import type { AppDatabase } from '../../db/index.ts';
 import {
   applicationRecords, searchFilters, userProfiles,
@@ -276,12 +277,16 @@ export class SchedulerService implements ISchedulerService {
     void this.runAutoApplyCycle();
   }
 
-  public async runStorageRetentionJob(): Promise<void> {
+  public async runStorageRetentionJob(snapshotsDir?: string): Promise<void> {
     if (this.queueService && typeof this.queueService.pruneCompletedAndFailedTasks === 'function') {
       const result = this.queueService.pruneCompletedAndFailedTasks(7);
       if (result.data !== null && result.data > 0) {
         logger.info(`Очистка устаревших задач очереди: удалено ${result.data} записей.`);
       }
+    }
+    const removed = pruneOldPlaywrightSnapshots(snapshotsDir, 3);
+    if (removed > 0) {
+      logger.info(`Очистка устаревших снимков Playwright (logs/snapshots): удалено ${removed} файлов.`);
     }
   }
 

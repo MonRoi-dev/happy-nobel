@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/main.ts",
+    "deploy": "bash scripts/deploy-remote.sh",
     "typecheck": "tsgo --noEmit",
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push"

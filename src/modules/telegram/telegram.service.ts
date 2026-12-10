@@ -12,7 +12,9 @@ import type {
   IHhHybridService,
   IHhMessagingService,
 } from '../hh-hybrid/index.ts';
+import type { IHealthServerService } from '../health/index.ts';
 import type { IGamingModeService, ILlmReplyService, ILlmService } from '../llm/index.ts';
+import { formatServerHealthReport } from './telegram-health.handler.ts';
 import { countTodayAppliedRecords } from '../scheduler/scheduler-notifications.helper.ts';
 import { agentLogger } from '../logger/index.ts';
 import { registerCaptchaHandlers, sendCaptchaAlertToAdmin } from './telegram-captcha.handler.ts';
@@ -81,6 +83,7 @@ export interface TelegramBotHooks {
   readonly llmReply?: ILlmReplyService;
   readonly captchaService?: IHhBrowserCaptchaService;
   readonly gamingModeService?: IGamingModeService;
+  readonly healthService?: IHealthServerService;
   readonly sleepFn?: (ms: number) => Promise<void>;
   readonly clientFetch?: typeof fetch;
 }
@@ -95,6 +98,7 @@ export class TelegramBotService implements ITelegramBotService {
   private readonly llmReply?: ILlmReplyService;
   private readonly captchaService?: IHhBrowserCaptchaService;
   private readonly gamingModeService?: IGamingModeService;
+  private readonly healthService?: IHealthServerService;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly onExportRequested?: (ctx: Context) => Promise<void>;
   private readonly onAutoApplyToggled?: (enabled: boolean) => Promise<void>;
@@ -117,6 +121,7 @@ export class TelegramBotService implements ITelegramBotService {
     this.llmReply = hooks?.llmReply;
     this.captchaService = hooks?.captchaService;
     this.gamingModeService = hooks?.gamingModeService;
+    this.healthService = hooks?.healthService;
     this.sleepFn = hooks?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.onExportRequested = hooks?.onExportRequested;
     this.onAutoApplyToggled = hooks?.onAutoApplyToggled;
@@ -507,6 +512,15 @@ export class TelegramBotService implements ITelegramBotService {
 
     this.bot.command('llm', async (ctx) => {
       await ctx.reply(await this.buildLlmStatusText(), { parse_mode: 'HTML', reply_markup: this.buildLlmStatusKeyboard() });
+    });
+
+    this.bot.command('health', async (ctx) => {
+      if (!this.healthService) {
+        await ctx.reply('⚠️ Модуль телеметрии сервера не подключен.');
+        return;
+      }
+      const snapshot = this.healthService.getSnapshot();
+      await ctx.reply(formatServerHealthReport(snapshot), { parse_mode: 'HTML' });
     });
 
     this.bot.command('logs', async (ctx) => {
