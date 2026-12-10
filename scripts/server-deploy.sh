@@ -222,9 +222,9 @@ rollback() {
   if [[ -f "$REQ_FILE" ]]; then
     local restored_req_hash
     restored_req_hash=$(sha256sum "$REQ_FILE" | awk '{print $1}')
-    if [[ "$deployed_req_hash" != "$PREV_REQ_HASH" || "$restored_req_hash" != "$PREV_REQ_HASH" || ! -d "$VENV_DIR" ]]; then
-      python3 -m venv "$VENV_DIR" || true
-      "$VENV_DIR/bin/pip" install --no-input -r "$REQ_FILE" || true
+    if [[ "$deployed_req_hash" != "$PREV_REQ_HASH" || "$restored_req_hash" != "$PREV_REQ_HASH" || ! -x "$VENV_DIR/bin/pip" ]]; then
+      rm -rf "$VENV_DIR" || true
+      (python3 -m venv "$VENV_DIR" && "$VENV_DIR/bin/pip" install --no-input -r "$REQ_FILE") || rm -rf "$VENV_DIR" || true
     fi
   fi
   restart_service || true
@@ -251,9 +251,13 @@ fi
 
 if [[ -f "$REQ_FILE" ]]; then
   NEW_REQ_HASH=$(sha256sum "$REQ_FILE" | awk '{print $1}')
-  if [[ ! -d "$VENV_DIR" || "$NEW_REQ_HASH" != "$PREV_REQ_HASH" ]]; then
+  if [[ ! -x "$VENV_DIR/bin/pip" || "$NEW_REQ_HASH" != "$PREV_REQ_HASH" ]]; then
     echo "[deploy] Syncing Python venv at $VENV_DIR..."
-    python3 -m venv "$VENV_DIR" || rollback "python3-venv failed (install: sudo apt install python3-venv)"
+    rm -rf "$VENV_DIR"
+    if ! python3 -m venv "$VENV_DIR"; then
+      rm -rf "$VENV_DIR"
+      rollback "python3-venv failed (install: sudo apt install python3-venv)"
+    fi
     "$VENV_DIR/bin/pip" install --no-input -r "$REQ_FILE" || rollback "pip install failed"
   else
     echo "[deploy] Python requirements unchanged, skipping pip install."
