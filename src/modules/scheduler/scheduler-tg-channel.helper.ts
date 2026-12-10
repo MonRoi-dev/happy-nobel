@@ -6,6 +6,7 @@ import type { IConfigStore, SafeResult } from '../config-store/index.ts';
 import type { IHhBrowserCaptchaService, IHhHybridService } from '../hh-hybrid/index.ts';
 import type { ILlmService } from '../llm/index.ts';
 import { extractApplicantProfileFields } from '../parser/index.ts';
+import type { IAccountActionGovernor } from '../sniper/index.ts';
 import type { ITelegramBotService } from '../telegram/index.ts';
 import {
   classifyChannelPostTarget,
@@ -103,6 +104,7 @@ export interface TgChannelCycleDeps {
   readonly captchaService?: IHhBrowserCaptchaService;
   readonly tgChannelScraper?: ITgChannelScraperService;
   readonly externalFormApplier?: IExternalFormApplierService;
+  readonly accountGovernor?: IAccountActionGovernor;
   readonly countTodayApplications: () => number;
   readonly resolveDailyLimit: () => number;
 }
@@ -157,6 +159,16 @@ async function applyDirectHhVacancyFromChannel(
     return 'skipped';
   }
 
+  if (deps.accountGovernor && typeof deps.accountGovernor.canRun === 'function') {
+    const decision = deps.accountGovernor.canRun('apply');
+    if (!decision.allowed) {
+      logger.info(
+        `[Пост ${post.postId}] Прямой отклик на HH.ru (${hhVacancyId}) отложен регулятором (${decision.reason}), повторим в следующем цикле.`
+      );
+      return 'skipped';
+    }
+  }
+
   logger.info(
     `[Пост ${post.postId}] Прямой отклик на HH.ru без фильтров и порога оценки: ${hhVacancyUrl}`
   );
@@ -196,17 +208,33 @@ async function applyDirectHhVacancyFromChannel(
 
   const coverLetter = letterRes.data ?? '';
   const skipForeign = deps.configStore.isSkipForeignVacanciesEnabled?.().data ?? true;
-
-  const applyRes = await deps.hhHybrid.applyToVacancy({
+  const applyInput = {
     vacancyId: hhVacancyId,
     vacancyUrl: hhVacancyUrl,
     resumeTitle: profile.hhResumeTitle,
     coverLetter,
     skipForeignVacancies: skipForeign,
-  });
+  };
+
+  let applyRes: SafeResult<boolean>;
+  if (deps.accountGovernor) {
+    const runRes = await deps.accountGovernor.run('apply', () =>
+      deps.hhHybrid.applyToVacancy(applyInput)
+    );
+    if (!runRes.executed) {
+      logger.info(
+        `[Пост ${post.postId}] Прямой отклик на HH.ru (${hhVacancyId}) отложен регулятором (${runRes.reason}), повторим в следующем цикле.`
+      );
+      return 'skipped';
+    }
+    applyRes = runRes.result;
+  } else {
+    applyRes = await deps.hhHybrid.applyToVacancy(applyInput);
+  }
 
   if (applyRes.error === 'CAPTCHA_REQUIRED') {
     logger.warn(`[Пост ${post.postId}] При отклике на HH.ru (${hhVacancyId}) потребовалась капча.`);
+    deps.accountGovernor?.recordCaptchaTriggered?.();
     await deps.captchaService?.handleCaptchaDetected({
       detected: true,
       pageUrl: hhVacancyUrl,

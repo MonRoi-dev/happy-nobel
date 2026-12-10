@@ -8,6 +8,7 @@ export {
   buildBlacklistText,
   escapeHtml,
   extractPdfResumeText,
+  formatAdminIncomingLog,
   formatBytes,
   handleApprovalAction,
   parseAndClampDailyLimit,
@@ -76,4 +77,36 @@ export {
   type ManualQueueKind,
   type ManualQueuePageData,
 } from './telegram-manual-queues.handler.ts';
+
+export {
+  buildFiltersManagerKeyboard,
+  buildFiltersManagerText,
+  buildSniperApprovalKeyboard,
+  buildSniperDashboardKeyboard,
+  buildWeeklySniperReportKeyboard,
+  formatSniperApprovalCard,
+  formatSniperDashboardText,
+  formatWeeklySniperReport,
+  handleFiltersCallback,
+  handleSniperCallback,
+  registerSniperAndFiltersHandlers,
+  type SniperCallbackResult,
+  type SniperHandlerDeps,
+} from './telegram-sniper.handler.ts';
+
+export {
+  SEARCH_SCHEDULES,
+  SearchAreaIdSchema,
+  SearchExcludedWordsSchema,
+  SearchQueryTextSchema,
+  SearchSalarySchema,
+  SearchScheduleSchema,
+  createSearchFiltersConversation,
+  createSniperSettingsConversation,
+  validateSearchFilterInputs,
+  type SearchFilterRawInputs,
+  type SearchSchedule,
+  type ValidatedSearchFilterInputs,
+} from './telegram-wizards.ts';
+
 

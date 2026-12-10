@@ -4,7 +4,11 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { InputFile } from 'grammy';
 import { eq } from 'drizzle-orm';
-import { createDatabaseContext, type DatabaseContext } from './db/index.ts';
+import {
+  cleanupLegacyResumeFilter,
+  createDatabaseContext,
+  type DatabaseContext,
+} from './db/index.ts';
 import { applicationRecords, userProfiles } from './db/schema.ts';
 import {
   ConfigStoreService,
@@ -42,6 +46,14 @@ import {
   type ISqliteQueueService,
 } from './modules/queue/index.ts';
 import { SchedulerService, type ISchedulerService } from './modules/scheduler/index.ts';
+import {
+  AccountActionGovernor,
+  CandidateRepository,
+  ScraperBridgeService,
+  SniperService,
+  type IAccountActionGovernor,
+  type ISniperService,
+} from './modules/sniper/index.ts';
 import { TelegramBotService, type ITelegramBotService } from './modules/telegram/index.ts';
 import {
   ExternalFormApplierService,
@@ -52,6 +64,14 @@ import {
 import { createLogger, formatErrorDetails } from './utils/logger.ts';
 
 const logger = createLogger('Main');
+
+function escapeHtmlSimple(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 export interface BootstrapCredentials {
   readonly botToken: string;
@@ -77,6 +97,11 @@ export interface ApplicationContainer {
   readonly tgChannelScraper?: ITgChannelScraperService;
   readonly externalFormApplier?: IExternalFormApplierService;
   readonly healthServer?: IHealthServerService;
+  readonly sniperService?: ISniperService;
+  readonly accountGovernor?: IAccountActionGovernor;
+  readonly cleanedLegacyFilters?: number;
+  readonly setTelegramRunning?: (running: boolean) => void;
+  readonly setAppReady?: (ready: boolean) => void;
 }
 
 export interface CliPromptAdapter {
@@ -194,6 +219,11 @@ export async function createApplicationContainer(
     return { data: null, error: credentialsResult.error ?? 'Bootstrap failed' };
   }
 
+  const cleanedLegacyFilters = cleanupLegacyResumeFilter(dbContext.sqlite);
+  if (cleanedLegacyFilters > 0) {
+    logger.warn(`Удалено устаревших фильтров resume-filter: ${cleanedLegacyFilters} (R1).`);
+  }
+
   const gamingMode = new GamingModeService(configStore);
   const llm = new LlmService(configStore, undefined, gamingMode);
   const llmReply = new LlmReplyService(configStore, { gamingModeService: gamingMode });
@@ -242,20 +272,81 @@ export async function createApplicationContainer(
 
   let schedulerRef: ISchedulerService | null = null;
   let telegramBotRef: ITelegramBotService | null = null;
+  let captchaServiceRef: IHhBrowserCaptchaService | null = null;
+  let isTelegramRunning = false;
+  let isAppReady = false;
+
+  const candidateRepo = new CandidateRepository(dbContext.db);
+  const accountGovernor = new AccountActionGovernor({
+    configStore,
+    db: dbContext.db,
+    isAwaitingCaptcha: () => captchaServiceRef?.isAwaitingCaptcha() ?? false,
+    isOtpLoginActive: () => hhHybrid.isOtpLoginActive(),
+  });
 
   const captchaService = new HhBrowserCaptchaService({
     hhHybrid,
     queueService: sqliteQueue,
     onNotifyCaptcha: async (snap) => {
+      accountGovernor.recordCaptchaTriggered();
       if (telegramBotRef && typeof telegramBotRef.sendCaptchaAlert === 'function') {
         return telegramBotRef.sendCaptchaAlert(snap);
       }
       return { data: false, error: 'Telegram bot not ready' };
     },
     onCaptchaResolved: async () => {
+      accountGovernor.recordCaptchaResolved();
       if (schedulerRef && configStore.get('AUTO_APPLY_ENABLED').data === 'true') {
         await schedulerRef.handleAutoApplyToggled(true);
       }
+    },
+  });
+  captchaServiceRef = captchaService;
+
+  const scraperBridge = new ScraperBridgeService(configStore, {
+    hhHybrid,
+    onBlocked: async (info) => {
+      logger.warn(
+        `Анонимный сборщик (Scrapling) приостановлен на 2 часа (${info.statusCodeOrExit}): ${info.reason}`
+      );
+      await telegramBotRef
+        ?.sendAdminMessage(
+          `🛑 <b>Анонимный сборщик (Scrapling) приостановлен на 2 часа</b>\nПричина: ${escapeHtmlSimple(
+            info.reason
+          )}`,
+          { parse_mode: 'HTML' }
+        )
+        .catch(() => undefined);
+    },
+  });
+
+  const sniperService = new SniperService({
+    configStore,
+    db: dbContext.db,
+    repo: candidateRepo,
+    scraperBridge,
+    governor: accountGovernor,
+    llm,
+    hhHybrid,
+    captchaService,
+    onSendApprovalCard: async (candidate) =>
+      telegramBotRef?.sendSniperApprovalCard
+        ? telegramBotRef.sendSniperApprovalCard(candidate)
+        : { data: false, error: 'Telegram bot not ready' },
+    onNotifyAdmin: async (html) => {
+      await telegramBotRef?.sendAdminMessage(html, { parse_mode: 'HTML' }).catch(() => undefined);
+    },
+    onApplicationSent: async (p) => {
+      await telegramBotRef
+        ?.sendAdminMessage(
+          `🎯 <b>Отклик отправлен (Снайпер ${p.todayCount}/${p.dailyLimit})</b>\n\n💼 <a href="${escapeHtmlSimple(
+            p.vacancyUrl
+          )}">${escapeHtmlSimple(p.positionTitle)}</a>\n🏢 ${escapeHtmlSimple(
+            p.companyName
+          )}\n💰 ${escapeHtmlSimple(p.salaryText)}\n📈 Итоговый балл: <b>${p.matchScore}/100</b>`,
+          { parse_mode: 'HTML', disable_web_page_preview: true }
+        )
+        .catch(() => undefined);
     },
   });
 
@@ -263,6 +354,9 @@ export async function createApplicationContainer(
     dbContext,
     configStore,
     isAwaitingCaptcha: () => captchaService.isAwaitingCaptcha(),
+    isTelegramRunning: () =>
+      isTelegramRunning && (typeof telegramBotRef?.isRunning === 'function' ? telegramBotRef.isRunning() : true),
+    isReady: () => isAppReady,
   });
 
   const telegramBot = new TelegramBotService(
@@ -277,6 +371,8 @@ export async function createApplicationContainer(
       captchaService,
       gamingModeService: gamingMode,
       healthService: healthServer,
+      sniperService,
+      accountGovernor,
       onExportRequested: async (ctx) => {
         const exportResult = await excelExporter.exportApplicationsReport();
         if (exportResult.error || !exportResult.data) {
@@ -317,6 +413,8 @@ export async function createApplicationContainer(
       queueService: sqliteQueue,
       tgChannelScraper,
       externalFormApplier,
+      sniperService,
+      accountGovernor,
     }
   );
   schedulerRef = scheduler;
@@ -387,7 +485,7 @@ export async function createApplicationContainer(
 
   const isHhLoggedIn = configStore.get('HH_IS_LOGGED_IN').data === 'true';
   const isAutoApply = configStore.get('AUTO_APPLY_ENABLED').data === 'true';
-  const dailyLimit = configStore.getDailyLimit().data ?? 50;
+  const dailyLimit = configStore.getDailyLimit().data ?? 20;
 
   logger.info(
     `Конфигурация готова | Admin ID: ${credentialsResult.data.adminId} | Bot Token: ${maskToken(
@@ -417,6 +515,15 @@ export async function createApplicationContainer(
       tgChannelScraper,
       externalFormApplier,
       healthServer,
+      sniperService,
+      accountGovernor,
+      cleanedLegacyFilters,
+      setTelegramRunning: (running: boolean) => {
+        isTelegramRunning = running;
+      },
+      setAppReady: (ready: boolean) => {
+        isAppReady = ready;
+      },
     },
     error: null,
   };
@@ -430,8 +537,19 @@ export async function bootstrapApplication(
     return { data: null, error: containerResult.error ?? 'Failed to initialize application' };
   }
 
-  const { dbContext, configStore, telegramBot, scheduler, queueWorker, gamingMode, hhHybrid, healthServer } =
-    containerResult.data;
+  const {
+    dbContext,
+    configStore,
+    telegramBot,
+    scheduler,
+    queueWorker,
+    gamingMode,
+    hhHybrid,
+    healthServer,
+    cleanedLegacyFilters,
+    setTelegramRunning,
+    setAppReady,
+  } = containerResult.data;
   const creds = configStore.getBootstrapCredentials();
 
   let isShuttingDown = false;
@@ -440,6 +558,8 @@ export async function bootstrapApplication(
       return;
     }
     isShuttingDown = true;
+    setAppReady?.(false);
+    setTelegramRunning?.(false);
     logger.info(`Получен сигнал ${signal}. Корректное завершение работы...`);
 
     try {
@@ -496,11 +616,35 @@ export async function bootstrapApplication(
   });
 
   try {
-    await healthServer?.start();
+    const healthRes = await healthServer?.start();
+    if (healthRes?.error) {
+      logger.error(`Не удалось запустить HTTP health-сервер: ${healthRes.error}`);
+    }
     await gamingMode?.start();
     queueWorker.start();
     await telegramBot.start();
+    setTelegramRunning?.(true);
+
+    if (healthRes?.error) {
+      await telegramBot
+        .sendAdminMessage(
+          `⚠️ <b>HTTP health-сервер не запущен:</b> ${escapeHtmlSimple(healthRes.error)}`,
+          { parse_mode: 'HTML' }
+        )
+        .catch(() => undefined);
+    }
+
+    if ((cleanedLegacyFilters ?? 0) > 0) {
+      await telegramBot
+        .sendAdminMessage(
+          '⚠️ Удалён устаревший фильтр <code>resume-filter</code> (R1). Настройте поисковые запросы через /filters.',
+          { parse_mode: 'HTML' }
+        )
+        .catch(() => undefined);
+    }
+
     await scheduler.start();
+    setAppReady?.(true);
     logger.info('Все сервисы успешно запущены и работают в штатном режиме (нажмите Ctrl+C для выхода).');
     return creds;
   } catch (err) {

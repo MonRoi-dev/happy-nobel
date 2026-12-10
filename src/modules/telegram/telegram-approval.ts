@@ -87,7 +87,7 @@ export async function handleApprovalAction(
       }
 
       const todayCount = deps.countTodayApplications();
-      const limit = deps.configStore.getDailyLimit().data ?? 50;
+      const limit = deps.configStore.getDailyLimit().data ?? 20;
 
       if (todayCount >= limit) {
         return {

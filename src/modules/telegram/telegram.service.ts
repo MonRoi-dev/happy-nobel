@@ -1,9 +1,18 @@
 import https from 'node:https';
 import { conversations } from '@grammyjs/conversations';
-import { and, gte, notInArray } from 'drizzle-orm';
+import { and, asc, gte, notInArray } from 'drizzle-orm';
 import { Bot, InlineKeyboard, type Context } from 'grammy';
 import type { AppDatabase } from '../../db/index.ts';
-import { applicationRecords, searchFilters, userProfiles, type ApplicationRecord, type NegotiationMessageRecord, type SearchFilter, type UserProfile } from '../../db/schema.ts';
+import {
+  applicationRecords,
+  searchFilters,
+  userProfiles,
+  type ApplicationRecord,
+  type NegotiationMessageRecord,
+  type SearchFilter,
+  type UserProfile,
+  type VacancyCandidate,
+} from '../../db/schema.ts';
 import { createLogger, formatErrorDetails } from '../../utils/logger.ts';
 import type { IConfigStore, SafeResult } from '../config-store/index.ts';
 import type {
@@ -17,6 +26,7 @@ import type { IGamingModeService, ILlmReplyService, ILlmService } from '../llm/i
 import { formatServerHealthReport } from './telegram-health.handler.ts';
 import { countTodayAppliedRecords } from '../scheduler/scheduler-notifications.helper.ts';
 import { agentLogger } from '../logger/index.ts';
+import type { IAccountActionGovernor, ISniperService } from '../sniper/index.ts';
 import { registerCaptchaHandlers, sendCaptchaAlertToAdmin } from './telegram-captcha.handler.ts';
 import {
   countManualQueueRecords,
@@ -36,12 +46,27 @@ import {
   registerMessagingHandlers,
 } from './telegram-messaging.handler.ts';
 import {
+  buildFiltersManagerKeyboard,
+  buildFiltersManagerText,
+  buildSniperApprovalKeyboard,
+  formatSniperApprovalCard,
+  registerSniperAndFiltersHandlers,
+} from './telegram-sniper.handler.ts';
+import {
   buildLlmStatusKeyboard, buildLlmStatusText, buildModelPickerKeyboard, extractPdfResumeText,
   parseAndClampDailyLimit, parseAndClampMinMatchScore, registerWizardConversations,
   type BotContext, type BotConversation, type DailyLimitParseResult, type WizardDeps,
 } from './telegram-wizards.ts';
 
 const logger = createLogger('Telegram');
+
+export function formatAdminIncomingLog(text: string): string {
+  if (text.startsWith('/')) {
+    const commandName = text.split(/\s+/)[0] ?? '/';
+    return `Входящая команда от администратора: ${commandName}`;
+  }
+  return `Входящее текстовое сообщение от администратора (len=${text.length})`;
+}
 
 export {
   BOT_MENU_COMMANDS, buildApprovalCardKeyboard, buildApprovalCardText, buildAutomationSettingsKeyboard,
@@ -60,9 +85,11 @@ export interface ITelegramBotService {
   readonly bot: Bot<BotContext>;
   start(): Promise<void>;
   stop(): Promise<void>;
+  isRunning?(): boolean;
   syncBotCommandMenu(): Promise<SafeResult<boolean>>;
   sendAdminMessage(text: string, options?: AdminMessageOptions): Promise<SafeResult<boolean>>;
   sendApprovalCard(record: ApplicationRecord): Promise<SafeResult<boolean>>;
+  sendSniperApprovalCard?(candidate: VacancyCandidate): Promise<SafeResult<boolean>>;
   sendUnreadChatNotification?(record: NegotiationMessageRecord): Promise<SafeResult<number>>;
   sendCaptchaAlert?(snapshot: CaptchaChallengeSnapshot): Promise<SafeResult<boolean>>;
   buildMainMenuKeyboard(): InlineKeyboard;
@@ -84,6 +111,8 @@ export interface TelegramBotHooks {
   readonly captchaService?: IHhBrowserCaptchaService;
   readonly gamingModeService?: IGamingModeService;
   readonly healthService?: IHealthServerService;
+  readonly sniperService?: ISniperService;
+  readonly accountGovernor?: IAccountActionGovernor;
   readonly sleepFn?: (ms: number) => Promise<void>;
   readonly clientFetch?: typeof fetch;
 }
@@ -99,11 +128,14 @@ export class TelegramBotService implements ITelegramBotService {
   private readonly captchaService?: IHhBrowserCaptchaService;
   private readonly gamingModeService?: IGamingModeService;
   private readonly healthService?: IHealthServerService;
+  private readonly sniperService?: ISniperService;
+  private readonly accountGovernor?: IAccountActionGovernor;
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly onExportRequested?: (ctx: Context) => Promise<void>;
   private readonly onAutoApplyToggled?: (enabled: boolean) => Promise<void>;
   private readonly onDailyLimitUpdated?: (newLimit: number) => Promise<void>;
   private isStopping = false;
+  private running = false;
 
   constructor(
     botToken: string,
@@ -122,6 +154,8 @@ export class TelegramBotService implements ITelegramBotService {
     this.captchaService = hooks?.captchaService;
     this.gamingModeService = hooks?.gamingModeService;
     this.healthService = hooks?.healthService;
+    this.sniperService = hooks?.sniperService;
+    this.accountGovernor = hooks?.accountGovernor;
     this.sleepFn = hooks?.sleepFn ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.onExportRequested = hooks?.onExportRequested;
     this.onAutoApplyToggled = hooks?.onAutoApplyToggled;
@@ -146,6 +180,10 @@ export class TelegramBotService implements ITelegramBotService {
     this.registerMiddlewaresAndHandlers();
   }
 
+  public isRunning(): boolean {
+    return this.running;
+  }
+
   public async start(): Promise<void> {
     this.isStopping = false;
     logger.info('Подключение к Telegram Bot API (проверка токена и инициализация long-polling)...');
@@ -155,11 +193,13 @@ export class TelegramBotService implements ITelegramBotService {
         timeout: 20,
         onStart: (botInfo) => {
           started = true;
+          this.running = true;
           logger.info(`Бот @${botInfo.username} (ID: ${botInfo.id}) запущен и слушает обновления.`);
           resolve();
         },
       });
       pollingPromise.catch((err) => {
+        this.running = false;
         if (this.isStopping) return resolve();
         logger.error('Критическая ошибка long-polling Telegram-бота', err);
         if (!started) reject(err);
@@ -183,6 +223,7 @@ export class TelegramBotService implements ITelegramBotService {
   public async stop(): Promise<void> {
     if (this.isStopping) return;
     this.isStopping = true;
+    this.running = false;
     logger.info('Остановка Telegram-бота...');
     try {
       await this.bot.stop();
@@ -236,6 +277,25 @@ export class TelegramBotService implements ITelegramBotService {
     }
   }
 
+  public async sendSniperApprovalCard(candidate: VacancyCandidate): Promise<SafeResult<boolean>> {
+    const adminId = this.configStore.get('TG_ADMIN_ID');
+    if (adminId.error || !adminId.data) {
+      logger.warn('Не удалось отправить sniper-карточку одобрения: TG_ADMIN_ID не настроен.');
+      return { data: null, error: adminId.error ?? 'TG_ADMIN_ID is not configured' };
+    }
+    try {
+      await this.bot.api.sendMessage(adminId.data, formatSniperApprovalCard(candidate), {
+        parse_mode: 'HTML',
+        reply_markup: buildSniperApprovalKeyboard(candidate.vacancyId),
+        link_preview_options: { is_disabled: true },
+      });
+      return { data: true, error: null };
+    } catch (err) {
+      logger.error('Ошибка отправки sniper-карточки одобрения администратору в Telegram', err);
+      return { data: null, error: formatErrorDetails(err) || 'Failed to send sniper approval card' };
+    }
+  }
+
   public async sendUnreadChatNotification(record: NegotiationMessageRecord): Promise<SafeResult<number>> {
     const adminId = this.configStore.get('TG_ADMIN_ID');
     if (adminId.error || !adminId.data) {
@@ -273,13 +333,14 @@ export class TelegramBotService implements ITelegramBotService {
   public buildMainMenuKeyboard(): InlineKeyboard {
     const isEnabled = this.configStore.get('AUTO_APPLY_ENABLED').data === 'true';
     const isLogged = this.configStore.get('HH_IS_LOGGED_IN').data === 'true';
-    const limit = this.configStore.getDailyLimit().data ?? 50;
+    const limit = this.configStore.getDailyLimit().data ?? 20;
     const todayCount = this.countTodayApplications();
     const hrQueueCount = countManualQueueRecords(this.db, 'hr');
     const formQueueCount = countManualQueueRecords(this.db, 'form');
 
     const kb = new InlineKeyboard()
       .text(isEnabled ? '⏸ Остановить автоотклики' : '▶️ Запустить автоотклики', 'menu:toggle_auto_apply').row()
+      .text('🎯 Снайпер', 'sniper:refresh').row()
       .text(`👤 Контакты HR / Почта (${hrQueueCount})`, 'mqueue:list:hr:0')
       .text(`🌐 Формы сайтов (${formQueueCount})`, 'mqueue:list:form:0').row()
       .text(`🎯 Лимит откликов в день (${todayCount}/${limit}, макс 100)`, 'menu:set_daily_limit').row()
@@ -306,9 +367,16 @@ export class TelegramBotService implements ITelegramBotService {
   public buildMainMenuText(): string {
     const isAuto = this.configStore.get('AUTO_APPLY_ENABLED').data === 'true';
     const isLogged = this.configStore.get('HH_IS_LOGGED_IN').data === 'true';
-    const limit = this.configStore.getDailyLimit().data ?? 50;
+    const limit = this.configStore.getDailyLimit().data ?? 20;
     const profile = this.getCurrentProfile();
-    const filter = this.getCurrentFilter();
+    const allFilters = this.getAllFilters();
+    const activeFilters = allFilters.filter((f) => f.isActive);
+    const filtersLabel =
+      allFilters.length === 0
+        ? 'Не настроен'
+        : activeFilters.length === 0
+          ? `Отключены (${allFilters.length})`
+          : activeFilters.map((f) => escapeHtml(f.queryText)).join(', ');
     const model = this.configStore.get('LLM_MODEL_NAME').data ?? 'не выбрана';
     const gamingMode =
       typeof this.configStore.getGamingMode === 'function'
@@ -325,6 +393,23 @@ export class TelegramBotService implements ITelegramBotService {
     const autoBump = this.configStore.isAutoBumpResumeEnabled().data ?? true;
     const answerQ = this.configStore.isAnswerQuestionsEnabled().data ?? true;
     const skipForeign = this.configStore.isSkipForeignVacanciesEnabled?.().data ?? true;
+    const sniperMode =
+      this.configStore.isSniperModeEnabled?.().data ??
+      (this.configStore.get('SNIPER_MODE').data !== 'false');
+    const sniperDryRun =
+      this.configStore.isSniperDryRunEnabled?.().data ??
+      (this.configStore.get('SNIPER_DRY_RUN').data === 'true');
+    const sniperSummary = this.sniperService?.getStatusSummary();
+    const govStatus = sniperSummary?.governor ?? this.accountGovernor?.getStatus() ?? null;
+    const sniperParts: string[] = [
+      sniperMode ? '🟢 ВКЛ' : '⚪ ВЫКЛ',
+      ...(sniperDryRun ? ['🧪 Dry-Run'] : []),
+    ];
+    if (sniperSummary) {
+      sniperParts.push(`очередь: ${sniperSummary.counts.queued}, ожид.: ${sniperSummary.counts.approval_pending}`);
+    } else if (govStatus) {
+      sniperParts.push(`сегодня: ${govStatus.todayApplied}/${govStatus.effectiveDailyLimit}`);
+    }
     const hrQueueCount = countManualQueueRecords(this.db, 'hr');
     const formQueueCount = countManualQueueRecords(this.db, 'form');
 
@@ -332,6 +417,7 @@ export class TelegramBotService implements ITelegramBotService {
       '🤖 <b>Панель управления HH.ru Auto-Responder</b>',
       '',
       `<b>Автоотклик:</b> ${isAuto ? '🟢 Активен' : '⏸ Остановлен'}`,
+      `<b>Снайпер-режим:</b> ${sniperParts.join(' | ')}`,
       `<b>Сессия HH.ru:</b> ${isLogged ? '🟢 Авторизована' : '🔴 Не выполнен вход'}`,
       `<b>Модель LLM (GPU):</b> <code>${escapeHtml(model)}</code>`,
       `<b>Игровой режим (NPU):</b> ${gamingModeLabel}`,
@@ -343,7 +429,7 @@ export class TelegramBotService implements ITelegramBotService {
       `<b>Автоответы на анкеты:</b> ${answerQ ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`,
       `<b>Пропуск вакансий за рубежом:</b> ${skipForeign ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`,
       `<b>Резюме:</b> ${profile ? escapeHtml(profile.hhResumeTitle) : 'Не загружено'}`,
-      `<b>Поисковый фильтр:</b> ${filter ? escapeHtml(filter.queryText) : 'Не настроен'}`,
+      `<b>Поисковые фильтры:</b> ${filtersLabel}`,
     ].join('\n');
   }
 
@@ -430,7 +516,7 @@ export class TelegramBotService implements ITelegramBotService {
         return;
       }
       if (ctx.message?.text) {
-        logger.info(`Входящее сообщение от администратора: "${ctx.message.text.slice(0, 60)}"`);
+        logger.info(formatAdminIncomingLog(ctx.message.text));
       } else if (ctx.callbackQuery?.data) {
         logger.info(`Нажата кнопка меню: [${ctx.callbackQuery.data}]`);
       } else if (ctx.message?.document) {
@@ -439,6 +525,9 @@ export class TelegramBotService implements ITelegramBotService {
       await next();
     });
 
+    // SECURITY (R5): Keep @grammyjs/conversations strictly in memory.
+    // Never switch to persistent disk/DB storage without scrubbing cookie/OTP/credential
+    // updates from conversation replay state.
     this.bot.use(conversations());
 
     const wizardDeps: WizardDeps = {
@@ -446,12 +535,20 @@ export class TelegramBotService implements ITelegramBotService {
       configStore: this.configStore,
       db: this.db,
       hhHybrid: this.hhHybrid,
+      llm: this.llm,
       buildMainMenuText: () => this.buildMainMenuText(),
       buildMainMenuKeyboard: () => this.buildMainMenuKeyboard(),
       buildLlmStatusText: () => this.buildLlmStatusText(),
       buildLlmStatusKeyboard: () => this.buildLlmStatusKeyboard(),
       buildAutomationSettingsText: () => this.buildAutomationSettingsText(),
       buildAutomationSettingsKeyboard: () => this.buildAutomationSettingsKeyboard(),
+      buildFiltersView: () => {
+        const filters = this.getAllFilters();
+        return {
+          text: buildFiltersManagerText(filters),
+          keyboard: buildFiltersManagerKeyboard(filters),
+        };
+      },
       onDailyLimitUpdated: this.onDailyLimitUpdated,
     };
 
@@ -499,7 +596,15 @@ export class TelegramBotService implements ITelegramBotService {
     });
 
     this.bot.command('filters', async (ctx) => {
-      await ctx.conversation.enter('searchFiltersWizard');
+      const filters = this.getAllFilters();
+      if (filters.length === 0) {
+        await ctx.conversation.enter('searchFiltersWizard');
+        return;
+      }
+      await ctx.reply(buildFiltersManagerText(filters), {
+        parse_mode: 'HTML',
+        reply_markup: buildFiltersManagerKeyboard(filters),
+      });
     });
 
     this.bot.command('resume', async (ctx) => {
@@ -602,12 +707,25 @@ export class TelegramBotService implements ITelegramBotService {
       await runUnloadLlm(ctx);
     });
 
+    this.bot.callbackQuery('menu:setup_filters', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      const filters = this.getAllFilters();
+      if (filters.length === 0) {
+        await ctx.conversation.enter('searchFiltersWizard');
+        return;
+      }
+      await this.safeEditMessageText(ctx, buildFiltersManagerText(filters), {
+        parse_mode: 'HTML',
+        reply_markup: buildFiltersManagerKeyboard(filters),
+      });
+    });
+
     const wizardTriggers: ReadonlyArray<readonly [string, string]> = [
       ['menu:upload_resume', 'uploadResumeWizard'],
-      ['menu:setup_filters', 'searchFiltersWizard'],
       ['menu:set_daily_limit', 'dailyLimitWizard'],
       ['menu:llm_set_model_manual', 'llmModelManualWizard'],
       ['menu:llm_set_base_url', 'llmBaseUrlWizard'],
+      ['menu:sniper_settings', 'sniperSettingsWizard'],
       ['settings:min_score', 'minMatchScoreWizard'],
     ];
 
@@ -643,6 +761,32 @@ export class TelegramBotService implements ITelegramBotService {
       await ctx.answerCallbackQuery();
       const current = this.configStore.getApprovalMode().data ?? 'auto';
       this.configStore.setApprovalMode(current === 'auto' ? 'manual' : 'auto');
+      await editSettings(ctx);
+    });
+
+    this.bot.callbackQuery('settings:toggle_sniper_mode', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      const current =
+        this.configStore.isSniperModeEnabled?.().data ??
+        (this.configStore.get('SNIPER_MODE').data !== 'false');
+      if (typeof this.configStore.setSniperModeEnabled === 'function') {
+        this.configStore.setSniperModeEnabled(!current);
+      } else {
+        this.configStore.set('SNIPER_MODE', !current ? 'true' : 'false');
+      }
+      await editSettings(ctx);
+    });
+
+    this.bot.callbackQuery('settings:toggle_sniper_dry_run', async (ctx) => {
+      await ctx.answerCallbackQuery();
+      const current =
+        this.configStore.isSniperDryRunEnabled?.().data ??
+        (this.configStore.get('SNIPER_DRY_RUN').data === 'true');
+      if (typeof this.configStore.setSniperDryRunEnabled === 'function') {
+        this.configStore.setSniperDryRunEnabled(!current);
+      } else {
+        this.configStore.set('SNIPER_DRY_RUN', !current ? 'true' : 'false');
+      }
       await editSettings(ctx);
     });
 
@@ -774,6 +918,13 @@ export class TelegramBotService implements ITelegramBotService {
       safeEditMessageText: this.safeEditMessageText.bind(this),
     });
 
+    registerSniperAndFiltersHandlers(this.bot, {
+      configStore: this.configStore,
+      db: this.db,
+      sniperService: this.sniperService,
+      safeEditMessageText: this.safeEditMessageText.bind(this),
+    });
+
     if (this.captchaService) {
       registerCaptchaHandlers(this.bot, this.captchaService);
     }
@@ -806,7 +957,7 @@ export class TelegramBotService implements ITelegramBotService {
     return this.db.select().from(userProfiles).limit(1).get() ?? null;
   }
 
-  private getCurrentFilter(): SearchFilter | null {
-    return this.db.select().from(searchFilters).limit(1).get() ?? null;
+  private getAllFilters(): SearchFilter[] {
+    return this.db.select().from(searchFilters).orderBy(asc(searchFilters.id)).all();
   }
 }

@@ -26,7 +26,7 @@ function createTestDatabase() {
     CREATE TABLE "app_settings" ("key" TEXT PRIMARY KEY NOT NULL, "value" TEXT NOT NULL);
     CREATE TABLE "company_blacklist" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "companyName" TEXT NOT NULL UNIQUE, "addedAt" TEXT NOT NULL);
     CREATE TABLE "user_profile" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "hhResumeTitle" TEXT NOT NULL, "resumeRawText" TEXT NOT NULL, "customPromptRules" TEXT);
-    CREATE TABLE "search_filters" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "queryText" TEXT NOT NULL, "excludedWords" TEXT, "areaId" TEXT, "schedule" TEXT, "salaryFrom" INTEGER);
+    CREATE TABLE "search_filters" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "queryText" TEXT NOT NULL, "excludedWords" TEXT, "areaId" TEXT, "schedule" TEXT, "salaryFrom" INTEGER, "isActive" INTEGER NOT NULL DEFAULT 1);
     CREATE TABLE "application_records" ("id" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, "vacancyId" TEXT NOT NULL UNIQUE, "companyName" TEXT NOT NULL, "positionTitle" TEXT NOT NULL, "salaryText" TEXT NOT NULL, "vacancyUrl" TEXT NOT NULL, "coverLetter" TEXT NOT NULL, "status" TEXT NOT NULL, "matchScore" INTEGER, "aiReasoning" TEXT, "lastEmployerMessage" TEXT, "isNotified" INTEGER NOT NULL DEFAULT 0, "appliedAt" TEXT NOT NULL, "updatedAt" TEXT NOT NULL);
   `);
   const db = drizzle({ client: sqlite });
@@ -550,7 +550,8 @@ test('TelegramBotService syncBotCommandMenu registers BOT_MENU_COMMANDS and pins
 
   const setCommandsCall = apiCalls.find((c) => c.method === 'setMyCommands');
   assert.ok(setCommandsCall);
-  assert.equal(BOT_MENU_COMMANDS.length, 12);
+  assert.equal(BOT_MENU_COMMANDS.length, 13);
+  assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'sniper'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'health'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'status'));
   assert.ok(BOT_MENU_COMMANDS.some((cmd) => cmd.command === 'logs'));

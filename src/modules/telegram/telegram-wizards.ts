@@ -3,12 +3,13 @@ import path from 'node:path';
 import { createConversation, type Conversation, type ConversationFlavor } from '@grammyjs/conversations';
 import { InlineKeyboard, type Context, type Bot } from 'grammy';
 import { extractText, getDocumentProxy } from 'unpdf';
+import { z } from 'zod';
 import {
   getExtendedUserProfile,
   replaceExtendedUserProfile,
   type AppDatabase,
 } from '../../db/index.ts';
-import { searchFilters } from '../../db/schema.ts';
+import { searchFilters, userProfiles } from '../../db/schema.ts';
 import type { IConfigStore, SafeResult } from '../config-store/index.ts';
 import type { IHhHybridService } from '../hh-hybrid/index.ts';
 import type { ILlmService } from '../llm/index.ts';
@@ -22,6 +23,125 @@ import {
 
 export type BotContext = ConversationFlavor<Context>;
 export type BotConversation = Conversation<BotContext, Context>;
+
+export const SEARCH_SCHEDULES = [
+  'remote',
+  'fullDay',
+  'shift',
+  'flexible',
+  'flyInFlyOut',
+] as const;
+
+export type SearchSchedule = (typeof SEARCH_SCHEDULES)[number];
+
+export const SearchQueryTextSchema = z
+  .string()
+  .trim()
+  .min(2, 'Поисковый запрос должен содержать минимум 2 символа.')
+  .refine((val) => val !== '-', 'Поисковый запрос не может быть "-".');
+
+export const SearchExcludedWordsSchema = z
+  .string()
+  .trim()
+  .transform((val) => (val === '-' || val.length === 0 ? null : val));
+
+export const SearchAreaIdSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => val === '-' || /^\d+$/.test(val),
+    'Код региона должен состоять только из цифр (например: 113 или 1) либо "-".'
+  )
+  .transform((val) => (val === '-' ? null : val));
+
+export const SearchScheduleSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => val === '-' || (SEARCH_SCHEDULES as readonly string[]).includes(val),
+    `График работы должен быть одним из: ${SEARCH_SCHEDULES.join(', ')} или "-".`
+  )
+  .transform((val): SearchSchedule | null => (val === '-' ? null : (val as SearchSchedule)));
+
+export const SearchSalarySchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => val === '-' || (/^\d+$/.test(val) && Number.parseInt(val, 10) > 0),
+    'Минимальная зарплата должна быть положительным целым числом либо "-".'
+  )
+  .transform((val) => (val === '-' ? null : Number.parseInt(val, 10)));
+
+export interface SearchFilterRawInputs {
+  readonly queryText: string;
+  readonly excludedWords: string;
+  readonly areaId: string;
+  readonly schedule: string;
+  readonly salaryFrom: string;
+}
+
+export interface ValidatedSearchFilterInputs {
+  readonly queryText: string;
+  readonly excludedWords: string | null;
+  readonly areaId: string | null;
+  readonly schedule: SearchSchedule | null;
+  readonly salaryFrom: number | null;
+}
+
+export function validateSearchFilterInputs(
+  input: SearchFilterRawInputs
+): SafeResult<ValidatedSearchFilterInputs> {
+  const queryRes = SearchQueryTextSchema.safeParse(input.queryText);
+  if (!queryRes.success) {
+    return {
+      data: null,
+      error: queryRes.error.issues[0]?.message ?? 'Некорректный поисковый запрос.',
+    };
+  }
+
+  const excludedRes = SearchExcludedWordsSchema.safeParse(input.excludedWords);
+  if (!excludedRes.success) {
+    return {
+      data: null,
+      error: excludedRes.error.issues[0]?.message ?? 'Некорректные слова-исключения.',
+    };
+  }
+
+  const areaRes = SearchAreaIdSchema.safeParse(input.areaId);
+  if (!areaRes.success) {
+    return {
+      data: null,
+      error: areaRes.error.issues[0]?.message ?? 'Некорректный код региона.',
+    };
+  }
+
+  const scheduleRes = SearchScheduleSchema.safeParse(input.schedule);
+  if (!scheduleRes.success) {
+    return {
+      data: null,
+      error: scheduleRes.error.issues[0]?.message ?? 'Некорректный график работы.',
+    };
+  }
+
+  const salaryRes = SearchSalarySchema.safeParse(input.salaryFrom);
+  if (!salaryRes.success) {
+    return {
+      data: null,
+      error: salaryRes.error.issues[0]?.message ?? 'Некорректная зарплата.',
+    };
+  }
+
+  return {
+    data: {
+      queryText: queryRes.data,
+      excludedWords: excludedRes.data,
+      areaId: areaRes.data,
+      schedule: scheduleRes.data,
+      salaryFrom: salaryRes.data,
+    },
+    error: null,
+  };
+}
 
 export interface DailyLimitParseResult {
   readonly limit: number;
@@ -317,12 +437,14 @@ export interface WizardDeps {
   readonly configStore: IConfigStore;
   readonly db: AppDatabase;
   readonly hhHybrid?: IHhHybridService;
+  readonly llm?: ILlmService;
   readonly buildMainMenuText: () => string;
   readonly buildMainMenuKeyboard: () => InlineKeyboard;
   readonly buildLlmStatusText: () => Promise<string>;
   readonly buildLlmStatusKeyboard: () => InlineKeyboard;
   readonly buildAutomationSettingsText: () => string;
   readonly buildAutomationSettingsKeyboard: () => InlineKeyboard;
+  readonly buildFiltersView?: () => { text: string; keyboard: InlineKeyboard };
   readonly onDailyLimitUpdated?: (newLimit: number) => Promise<void>;
 }
 
@@ -425,44 +547,135 @@ export function createUploadResumeConversation(deps: WizardDeps) {
 
 export function createSearchFiltersConversation(deps: WizardDeps) {
   return async (conversation: BotConversation, ctx: Context): Promise<void> => {
+    const showAfterAbortOrDone = async () => {
+      if (deps.buildFiltersView) {
+        const view = await conversation.external(() => deps.buildFiltersView!());
+        await ctx.reply(view.text, {
+          parse_mode: 'HTML',
+          reply_markup: view.keyboard,
+        });
+        return;
+      }
+      const menuText = await conversation.external(() => deps.buildMainMenuText());
+      const menuKb = await conversation.external(() => deps.buildMainMenuKeyboard());
+      await ctx.reply(menuText, {
+        parse_mode: 'HTML',
+        reply_markup: menuKb,
+      });
+    };
+
     await ctx.reply(
-      '🔍 <b>Настройка фильтров поиска вакансий</b>\nВведите ключевые слова, должность и стек (например: <code>Node.js TypeScript Backend</code>):',
+      '🔍 <b>Добавление фильтра поиска вакансий</b>\nВведите ключевые слова, должность и стек (например: <code>Node.js TypeScript Backend</code>) или <code>-</code> для отмены:',
       { parse_mode: 'HTML' }
     );
-    const queryMsg = await conversation.waitFor('message:text');
-    const queryText = queryMsg.message.text.trim();
+
+    let queryText = '';
+    while (true) {
+      const queryMsg = await conversation.waitFor('message:text');
+      const rawQuery = queryMsg.message.text.trim();
+      if (rawQuery === '-' || rawQuery.toLowerCase() === 'cancel') {
+        await ctx.reply('Добавление фильтра поиска отменено.');
+        await showAfterAbortOrDone();
+        return;
+      }
+      const queryRes = SearchQueryTextSchema.safeParse(rawQuery);
+      if (queryRes.success) {
+        queryText = queryRes.data;
+        break;
+      }
+      await ctx.reply(
+        `❌ ${escapeHtml(queryRes.error.issues[0]?.message ?? 'Некорректный запрос.')}\nПопробуйте снова или отправьте <code>-</code> для отмены:`,
+        { parse_mode: 'HTML' }
+      );
+    }
 
     await ctx.reply(
       'Введите слова-исключения через запятую (например: <code>PHP, 1C, Junior</code>) или <code>-</code>, чтобы пропустить:',
       { parse_mode: 'HTML' }
     );
     const excludedMsg = await conversation.waitFor('message:text');
-    const excludedWords = excludedMsg.message.text.trim() === '-' ? null : excludedMsg.message.text.trim();
+    const rawExcluded = excludedMsg.message.text.trim();
+    if (rawExcluded.toLowerCase() === 'cancel') {
+      await ctx.reply('Добавление фильтра поиска отменено.');
+      await showAfterAbortOrDone();
+      return;
+    }
+    const excludedRes = SearchExcludedWordsSchema.safeParse(rawExcluded);
+    const excludedWords = excludedRes.success ? excludedRes.data : null;
 
     await ctx.reply(
       'Введите код региона HH.ru (например: <code>113</code> — Россия, <code>1</code> — Москва, или <code>-</code> для поиска везде):',
       { parse_mode: 'HTML' }
     );
-    const areaMsg = await conversation.waitFor('message:text');
-    const areaId = areaMsg.message.text.trim() === '-' ? null : areaMsg.message.text.trim();
+    let areaId: string | null = null;
+    while (true) {
+      const areaMsg = await conversation.waitFor('message:text');
+      const rawArea = areaMsg.message.text.trim();
+      if (rawArea.toLowerCase() === 'cancel') {
+        await ctx.reply('Добавление фильтра поиска отменено.');
+        await showAfterAbortOrDone();
+        return;
+      }
+      const areaRes = SearchAreaIdSchema.safeParse(rawArea);
+      if (areaRes.success) {
+        areaId = areaRes.data;
+        break;
+      }
+      await ctx.reply(
+        `❌ ${escapeHtml(areaRes.error.issues[0]?.message ?? 'Некорректный код региона.')}\nВведите число (например: <code>113</code>), <code>-</code> для пропуска или <code>cancel</code> для отмены:`,
+        { parse_mode: 'HTML' }
+      );
+    }
 
     await ctx.reply(
-      'Введите график работы (<code>remote</code> — удаленная работа, <code>fullDay</code> — полный день, или <code>-</code> для любого):',
+      `Введите график работы (<code>${SEARCH_SCHEDULES.join('</code>, <code>')}</code>) или <code>-</code> для любого:`,
       { parse_mode: 'HTML' }
     );
-    const scheduleMsg = await conversation.waitFor('message:text');
-    const schedule = scheduleMsg.message.text.trim() === '-' ? null : scheduleMsg.message.text.trim();
+    let schedule: SearchSchedule | null = null;
+    while (true) {
+      const scheduleMsg = await conversation.waitFor('message:text');
+      const rawSchedule = scheduleMsg.message.text.trim();
+      if (rawSchedule.toLowerCase() === 'cancel') {
+        await ctx.reply('Добавление фильтра поиска отменено.');
+        await showAfterAbortOrDone();
+        return;
+      }
+      const scheduleRes = SearchScheduleSchema.safeParse(rawSchedule);
+      if (scheduleRes.success) {
+        schedule = scheduleRes.data;
+        break;
+      }
+      await ctx.reply(
+        `❌ ${escapeHtml(scheduleRes.error.issues[0]?.message ?? 'Некорректный график.')}\nДопустимо: <code>${SEARCH_SCHEDULES.join('</code>, <code>')}</code>, <code>-</code> или <code>cancel</code>:`,
+        { parse_mode: 'HTML' }
+      );
+    }
 
     await ctx.reply(
       'Введите минимальную зарплату в рублях числом (например: <code>250000</code>) или <code>-</code>, чтобы не фильтровать:',
       { parse_mode: 'HTML' }
     );
-    const salaryMsg = await conversation.waitFor('message:text');
-    const rawSalary = salaryMsg.message.text.trim();
-    const salaryFrom = /^\d+$/.test(rawSalary) ? Number.parseInt(rawSalary, 10) : null;
+    let salaryFrom: number | null = null;
+    while (true) {
+      const salaryMsg = await conversation.waitFor('message:text');
+      const rawSalary = salaryMsg.message.text.trim();
+      if (rawSalary.toLowerCase() === 'cancel') {
+        await ctx.reply('Добавление фильтра поиска отменено.');
+        await showAfterAbortOrDone();
+        return;
+      }
+      const salaryRes = SearchSalarySchema.safeParse(rawSalary);
+      if (salaryRes.success) {
+        salaryFrom = salaryRes.data;
+        break;
+      }
+      await ctx.reply(
+        `❌ ${escapeHtml(salaryRes.error.issues[0]?.message ?? 'Некорректная зарплата.')}\nВведите положительное число, <code>-</code> или <code>cancel</code>:`,
+        { parse_mode: 'HTML' }
+      );
+    }
 
     await conversation.external(() => {
-      deps.db.delete(searchFilters).run();
       deps.db
         .insert(searchFilters)
         .values({
@@ -471,24 +684,21 @@ export function createSearchFiltersConversation(deps: WizardDeps) {
           areaId,
           schedule,
           salaryFrom,
+          isActive: true,
         })
         .run();
     });
 
-    const menuText = await conversation.external(() => deps.buildMainMenuText());
-    const menuKb = await conversation.external(() => deps.buildMainMenuKeyboard());
-
-    await ctx.reply('✅ Фильтры поиска вакансий сохранены!');
-    await ctx.reply(menuText, {
+    await ctx.reply(`✅ Фильтр поиска «${escapeHtml(queryText)}» добавлен!`, {
       parse_mode: 'HTML',
-      reply_markup: menuKb,
     });
+    await showAfterAbortOrDone();
   };
 }
 
 export function createDailyLimitConversation(deps: WizardDeps) {
   return async (conversation: BotConversation, ctx: Context): Promise<void> => {
-    const currentLimit = await conversation.external(() => deps.configStore.getDailyLimit().data ?? 50);
+    const currentLimit = await conversation.external(() => deps.configStore.getDailyLimit().data ?? 20);
     await ctx.reply(
       `🎯 Введите новый дневной лимит откликов (число от 1 до 100).\nТекущий лимит: ${currentLimit}`
     );
@@ -772,6 +982,7 @@ export function createHhLoginConversation(deps: WizardDeps) {
 
     const credMsg = await conversation.waitFor('message:text');
     const credential = credMsg.message.text.trim();
+    await credMsg.deleteMessage().catch(() => undefined);
     if (credential === '-' || credential.toLowerCase() === 'cancel') {
       await ctx.reply('Вход в HH.ru отменен.');
       await showMainMenu();
@@ -838,6 +1049,359 @@ export function createHhLoginConversation(deps: WizardDeps) {
   };
 }
 
+interface SniperWizardValues {
+  readonly experience: string;
+  readonly minSalary: string;
+  readonly dailyLimit: string;
+  readonly hourlyLimit: string;
+  readonly workHours: string;
+  readonly autoThreshold: string;
+  readonly minMatchScore: string;
+  readonly maxResponses: string;
+}
+
+function readCurrentSniperWizardValues(configStore: IConfigStore): SniperWizardValues {
+  const snap = configStore.getSniperConfig?.();
+  if (snap && snap.error === null && snap.data) {
+    return {
+      experience: snap.data.experience,
+      minSalary: snap.data.minSalary !== null ? String(snap.data.minSalary) : '',
+      dailyLimit: String(snap.data.dailyLimit),
+      hourlyLimit: String(snap.data.hourlyLimit),
+      workHours: snap.data.workHours,
+      autoThreshold: String(snap.data.autoThreshold),
+      minMatchScore: String(snap.data.minMatchScore),
+      maxResponses: String(snap.data.maxResponses),
+    };
+  }
+
+  return {
+    experience: (configStore.get('SNIPER_EXPERIENCE').data ?? '').trim(),
+    minSalary: (configStore.get('SNIPER_MIN_SALARY').data ?? '').trim(),
+    dailyLimit: String(configStore.getDailyLimit().data ?? 20),
+    hourlyLimit: (configStore.get('SNIPER_HOURLY_LIMIT').data ?? '3').trim() || '3',
+    workHours: (configStore.get('SNIPER_WORK_HOURS').data ?? '10-19').trim() || '10-19',
+    autoThreshold: (configStore.get('SNIPER_AUTO_THRESHOLD').data ?? '85').trim() || '85',
+    minMatchScore: String(configStore.getMinMatchScore().data ?? 70),
+    maxResponses: (configStore.get('SNIPER_MAX_RESPONSES').data ?? '800').trim() || '800',
+  };
+}
+
+function formatSniperExperienceLabel(exp: string): string {
+  switch (exp) {
+    case 'noExperience':
+      return 'нет опыта (noExperience)';
+    case 'between1And3':
+      return '1–3 года (between1And3)';
+    case 'between3And6':
+      return '3–6 лет (between3And6)';
+    case 'moreThan6':
+      return 'более 6 лет (moreThan6)';
+    default:
+      return 'не задан';
+  }
+}
+
+function formatSniperWizardConfigSummary(values: SniperWizardValues): string {
+  return [
+    `• <b>Опыт (SNIPER_EXPERIENCE):</b> <code>${escapeHtml(formatSniperExperienceLabel(values.experience))}</code>`,
+    `• <b>Мин. зарплата (SNIPER_MIN_SALARY):</b> ${values.minSalary ? `${escapeHtml(values.minSalary)} ₽` : 'не задана'}`,
+    `• <b>Дневной лимит (DAILY_LIMIT):</b> ${escapeHtml(values.dailyLimit)}`,
+    `• <b>Лимит в час (SNIPER_HOURLY_LIMIT):</b> ${escapeHtml(values.hourlyLimit)}`,
+    `• <b>Рабочие часы (SNIPER_WORK_HOURS):</b> <code>${escapeHtml(values.workHours)}</code>`,
+    `• <b>Порог автоотклика (SNIPER_AUTO_THRESHOLD):</b> ${escapeHtml(values.autoThreshold)}/100`,
+    `• <b>Мин. порог Fit ИИ (MIN_MATCH_SCORE):</b> ${escapeHtml(values.minMatchScore)}/100`,
+    `• <b>Макс. конкуренция откликов (SNIPER_MAX_RESPONSES):</b> ${escapeHtml(values.maxResponses)}`,
+  ].join('\n');
+}
+
+export function createSniperSettingsConversation(deps: WizardDeps) {
+  return async (conversation: BotConversation, ctx: Context): Promise<void> => {
+    const showAutomationSettings = async () => {
+      const settingsText = await conversation.external(() => deps.buildAutomationSettingsText());
+      const settingsKb = await conversation.external(() => deps.buildAutomationSettingsKeyboard());
+      await ctx.reply(settingsText, { parse_mode: 'HTML', reply_markup: settingsKb });
+    };
+
+    const current = await conversation.external(() => readCurrentSniperWizardValues(deps.configStore));
+
+    const choiceKb = new InlineKeyboard()
+      .text('🤖 Извлечь грейд и ЗП из резюме (LLM)', 'sniper_cfg:llm').row()
+      .text('✏️ Настроить вручную', 'sniper_cfg:manual').row()
+      .text('❌ Отмена', 'sniper_cfg:cancel');
+
+    await ctx.reply(
+      [
+        '⚙️ <b>Настройка параметров Снайпер-режима</b>',
+        '',
+        '<b>Текущая конфигурация:</b>',
+        formatSniperWizardConfigSummary(current),
+        '',
+        'Выберите способ настройки:',
+      ].join('\n'),
+      { parse_mode: 'HTML', reply_markup: choiceKb }
+    );
+
+    const choiceCtx = await conversation.waitForCallbackQuery([
+      'sniper_cfg:llm',
+      'sniper_cfg:manual',
+      'sniper_cfg:cancel',
+    ]);
+    await choiceCtx.answerCallbackQuery();
+    const choice = choiceCtx.callbackQuery.data;
+
+    if (choice === 'sniper_cfg:cancel') {
+      await ctx.reply('Настройка снайпера отменена.');
+      await showAutomationSettings();
+      return;
+    }
+
+    if (choice === 'sniper_cfg:llm') {
+      const profile = await conversation.external(
+        () => deps.db.select().from(userProfiles).limit(1).get() ?? null
+      );
+
+      if (!profile || !profile.resumeRawText || profile.resumeRawText.trim().length < 10) {
+        await ctx.reply(
+          '⚠️ Резюме не найдено в базе. Загрузите резюме через /resume или настройте параметры вручную.'
+        );
+        await showAutomationSettings();
+        return;
+      }
+
+      if (!deps.llm?.extractProfilePreferences) {
+        await ctx.reply('⚠️ Функция LLM-извлечения параметров резюме не поддерживается.');
+        await showAutomationSettings();
+        return;
+      }
+
+      await ctx.reply('⏳ Анализирую резюме через LLM для извлечения грейда и зарплаты...');
+      const extracted = await conversation.external(() =>
+        deps.llm!.extractProfilePreferences!(profile.resumeRawText)
+      );
+
+      if (extracted.error || !extracted.data) {
+        await ctx.reply(
+          `❌ Не удалось извлечь параметры из резюме: ${escapeHtml(extracted.error ?? 'ошибка LLM')}`,
+          { parse_mode: 'HTML' }
+        );
+        await showAutomationSettings();
+        return;
+      }
+
+      const expPreview = extracted.data.experience
+        ? formatSniperExperienceLabel(extracted.data.experience)
+        : 'не определён';
+      const salPreview =
+        extracted.data.minSalary !== null ? `${extracted.data.minSalary} ₽` : 'не указана';
+
+      const confirmKb = new InlineKeyboard()
+        .text('✅ Применить', 'sniper_cfg:llm_apply')
+        .text('✏️ Ввести вручную', 'sniper_cfg:llm_manual')
+        .row()
+        .text('❌ Отмена', 'sniper_cfg:llm_cancel');
+
+      await ctx.reply(
+        [
+          '🤖 <b>Результат анализа резюме (LLM):</b>',
+          '',
+          `• <b>Опыт:</b> <code>${escapeHtml(expPreview)}</code>`,
+          `• <b>Мин. зарплата:</b> <b>${escapeHtml(salPreview)}</b>`,
+          `• <b>Обоснование:</b> <i>${escapeHtml(extracted.data.reasoning)}</i>`,
+          '',
+          'Применить эти настройки?',
+        ].join('\n'),
+        { parse_mode: 'HTML', reply_markup: confirmKb }
+      );
+
+      const confirmCtx = await conversation.waitForCallbackQuery([
+        'sniper_cfg:llm_apply',
+        'sniper_cfg:llm_manual',
+        'sniper_cfg:llm_cancel',
+      ]);
+      await confirmCtx.answerCallbackQuery();
+      const confirmAction = confirmCtx.callbackQuery.data;
+
+      if (confirmAction === 'sniper_cfg:llm_cancel') {
+        await ctx.reply('Изменения из LLM не применены.');
+        await showAutomationSettings();
+        return;
+      }
+
+      if (confirmAction === 'sniper_cfg:llm_apply') {
+        const saveOutcome = await conversation.external(() => {
+          const errors: string[] = [];
+          if (extracted.data!.experience !== null) {
+            const expRes = deps.configStore.set('SNIPER_EXPERIENCE', extracted.data!.experience);
+            if (expRes.error) errors.push(expRes.error);
+          }
+          if (extracted.data!.minSalary !== null) {
+            const salRes = deps.configStore.set(
+              'SNIPER_MIN_SALARY',
+              String(extracted.data!.minSalary)
+            );
+            if (salRes.error) errors.push(salRes.error);
+          }
+          return {
+            errors,
+            updated: readCurrentSniperWizardValues(deps.configStore),
+          };
+        });
+
+        if (saveOutcome.errors.length > 0) {
+          await ctx.reply(`❌ Ошибка сохранения: ${escapeHtml(saveOutcome.errors.join('; '))}`, {
+            parse_mode: 'HTML',
+          });
+        } else {
+          await ctx.reply(
+            [
+              '✅ <b>Настройки из резюме применены!</b>',
+              '',
+              formatSniperWizardConfigSummary(saveOutcome.updated),
+            ].join('\n'),
+            { parse_mode: 'HTML' }
+          );
+        }
+        await showAutomationSettings();
+        return;
+      }
+      // sniper_cfg:llm_manual falls through into manual step-by-step configuration
+    }
+
+    const promptAndSaveStep = async (opts: {
+      readonly promptHtml: string;
+      readonly settingKey:
+        | 'SNIPER_EXPERIENCE'
+        | 'SNIPER_MIN_SALARY'
+        | 'DAILY_LIMIT'
+        | 'SNIPER_HOURLY_LIMIT'
+        | 'SNIPER_WORK_HOURS'
+        | 'SNIPER_AUTO_THRESHOLD'
+        | 'MIN_MATCH_SCORE'
+        | 'SNIPER_MAX_RESPONSES';
+      readonly clearTokens?: ReadonlyArray<string>;
+      readonly onSaved?: (savedValue: string) => Promise<void>;
+    }): Promise<'saved' | 'kept' | 'aborted'> => {
+      await ctx.reply(opts.promptHtml, { parse_mode: 'HTML' });
+
+      while (true) {
+        const msg = await conversation.waitFor('message:text');
+        const raw = msg.message.text.trim();
+
+        if (raw.toLowerCase() === 'cancel' || raw.toLowerCase() === 'отмена') {
+          return 'aborted';
+        }
+        if (raw === '=' || raw === '-') {
+          return 'kept';
+        }
+
+        const valueToSet =
+          opts.clearTokens && opts.clearTokens.includes(raw.toLowerCase()) ? '' : raw;
+
+        const saveRes = await conversation.external(async () => {
+          const res = deps.configStore.set(opts.settingKey, valueToSet);
+          if (!res.error && res.data !== null && opts.onSaved) {
+            await opts.onSaved(res.data);
+          }
+          return res;
+        });
+
+        if (!saveRes.error && saveRes.data !== null) {
+          return 'saved';
+        }
+
+        await ctx.reply(
+          `❌ ${escapeHtml(saveRes.error ?? 'Некорректное значение.')}\nПопробуйте снова, отправьте <code>=</code> (или <code>-</code>), чтобы оставить текущее, или <code>cancel</code> для выхода:`,
+          { parse_mode: 'HTML' }
+        );
+      }
+    };
+
+    const steps: Array<Parameters<typeof promptAndSaveStep>[0]> = [
+      {
+        settingKey: 'SNIPER_EXPERIENCE',
+        clearTokens: ['clear', 'сброс'],
+        promptHtml:
+          `1/8. <b>Категория опыта (SNIPER_EXPERIENCE)</b>\nТекущее: <code>${escapeHtml(formatSniperExperienceLabel(current.experience))}</code>\n\n` +
+          'Введите одно из: <code>noExperience</code>, <code>between1And3</code>, <code>between3And6</code>, <code>moreThan6</code>, ' +
+          '<code>clear</code> (сбросить) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'SNIPER_MIN_SALARY',
+        clearTokens: ['0', 'clear', 'сброс'],
+        promptHtml:
+          `2/8. <b>Минимальная зарплата в ₽ (SNIPER_MIN_SALARY)</b>\nТекущее: <b>${current.minSalary ? escapeHtml(current.minSalary) : 'не задана'}</b>\n\n` +
+          'Введите число (например <code>250000</code>), <code>0</code> / <code>clear</code> (убрать порог) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'DAILY_LIMIT',
+        promptHtml:
+          `3/8. <b>Дневной лимит откликов (DAILY_LIMIT, 1..100)</b>\nТекущее: <b>${escapeHtml(current.dailyLimit)}</b>\n\n` +
+          'Введите число от <code>1</code> до <code>100</code> (по умолчанию <code>20</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+        onSaved: async (savedVal) => {
+          const numeric = Number.parseInt(savedVal, 10);
+          if (Number.isFinite(numeric) && deps.onDailyLimitUpdated) {
+            await deps.onDailyLimitUpdated(numeric);
+          }
+        },
+      },
+      {
+        settingKey: 'SNIPER_HOURLY_LIMIT',
+        promptHtml:
+          `4/8. <b>Почасовой лимит откликов (SNIPER_HOURLY_LIMIT, 1..20)</b>\nТекущее: <b>${escapeHtml(current.hourlyLimit)}</b>\n\n` +
+          'Введите число от <code>1</code> до <code>20</code> (по умолчанию <code>3</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'SNIPER_WORK_HOURS',
+        promptHtml:
+          `5/8. <b>Рабочее окно откликов (SNIPER_WORK_HOURS)</b>\nТекущее: <code>${escapeHtml(current.workHours)}</code>\n\n` +
+          'Введите диапазон часов в формате <code>HH-HH</code> (например <code>10-19</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'SNIPER_AUTO_THRESHOLD',
+        promptHtml:
+          `6/8. <b>Порог авто-постановки в очередь без одобрения (SNIPER_AUTO_THRESHOLD, 0..100)</b>\nТекущее: <b>${escapeHtml(current.autoThreshold)}</b>\n\n` +
+          'Введите число от <code>0</code> до <code>100</code> (по умолчанию <code>85</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'MIN_MATCH_SCORE',
+        promptHtml:
+          `7/8. <b>Минимальный порог Fit ИИ (MIN_MATCH_SCORE, 0..100)</b>\nТекущее: <b>${escapeHtml(current.minMatchScore)}</b>\n\n` +
+          'Введите число от <code>0</code> до <code>100</code> (по умолчанию <code>70</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+      {
+        settingKey: 'SNIPER_MAX_RESPONSES',
+        promptHtml:
+          `8/8. <b>Максимум откликов на вакансию (SNIPER_MAX_RESPONSES, 10..10000)</b>\nТекущее: <b>${escapeHtml(current.maxResponses)}</b>\n\n` +
+          'Введите число от <code>10</code> до <code>10000</code> (по умолчанию <code>800</code>) или <code>=</code> / <code>-</code> (оставить текущее):',
+      },
+    ];
+
+    for (const step of steps) {
+      const outcome = await promptAndSaveStep(step);
+      if (outcome === 'aborted') {
+        await ctx.reply('Настройка снайпера прервана.');
+        await showAutomationSettings();
+        return;
+      }
+    }
+
+    const updated = await conversation.external(() => readCurrentSniperWizardValues(deps.configStore));
+    await ctx.reply(
+      [
+        '✅ <b>Настройки Снайпер-режима сохранены!</b>',
+        '',
+        formatSniperWizardConfigSummary(updated),
+      ].join('\n'),
+      { parse_mode: 'HTML' }
+    );
+    await showAutomationSettings();
+  };
+}
+
+// SECURITY (R5): Keep @grammyjs/conversations strictly on in-memory storage.
+// Never switch conversations() to persistent disk/DB storage without scrubbing
+// cookie (hhtoken), phone/email credential, and OTP code updates from replay state.
 export function registerWizardConversations(bot: Bot<BotContext>, deps: WizardDeps): void {
   bot.use(createConversation(createHhLoginConversation(deps), { id: 'hhLoginWizard' }));
   bot.use(createConversation(createUploadResumeConversation(deps), { id: 'uploadResumeWizard' }));
@@ -847,4 +1411,5 @@ export function registerWizardConversations(bot: Bot<BotContext>, deps: WizardDe
   bot.use(createConversation(createLlmModelManualConversation(deps), { id: 'llmModelManualWizard' }));
   bot.use(createConversation(createMinMatchScoreConversation(deps), { id: 'minMatchScoreWizard' }));
   bot.use(createConversation(createAddBlacklistCompanyConversation(deps), { id: 'addBlacklistWizard' }));
+  bot.use(createConversation(createSniperSettingsConversation(deps), { id: 'sniperSettingsWizard' }));
 }

@@ -6,6 +6,13 @@ import type {
 } from '../hh-hybrid/index.ts';
 import type { ISqliteQueueService } from '../queue/index.ts';
 import type {
+  IAccountActionGovernor,
+  ISniperService,
+  SniperDiscoverySummary,
+  SniperDispatchSummary,
+  SniperScoringSummary,
+} from '../sniper/index.ts';
+import type {
   IExternalFormApplierService,
   ITgChannelScraperService,
 } from '../tg-channel/index.ts';
@@ -29,6 +36,12 @@ export interface SchedulerOptions {
   readonly tgChannelScraper?: ITgChannelScraperService;
   readonly externalFormApplier?: IExternalFormApplierService;
   readonly tgChannelCronPattern?: string;
+  readonly sniperService?: ISniperService;
+  readonly accountGovernor?: IAccountActionGovernor;
+  readonly sniperDiscoveryCronPattern?: string;
+  readonly sniperDispatchCronPattern?: string;
+  readonly sniperWeeklyReportCronPattern?: string;
+  readonly maxSniperDiscoveryJitterMs?: number;
 }
 
 export interface TgChannelCycleSummary {
@@ -65,6 +78,11 @@ export interface ISchedulerService {
   handleDailyLimitUpdated(newLimit: number): Promise<void>;
   runAutoApplyCycle(): Promise<SafeResult<AutoApplyCycleSummary>>;
   runTgChannelAutoApplyCycle?(): Promise<SafeResult<TgChannelCycleSummary>>;
+  runSniperDiscoveryCycle?(): Promise<
+    SafeResult<{ discovery: SniperDiscoverySummary; scoring: SniperScoringSummary }>
+  >;
+  runSniperDispatchTick?(): Promise<SafeResult<SniperDispatchSummary>>;
+  runWeeklySniperReport?(): Promise<SafeResult<boolean>>;
   runNegotiationsSyncAndNotify(): Promise<SafeResult<SyncNotificationsSummary>>;
   runAutoBumpResume(): Promise<SafeResult<'bumped' | 'not_ready' | 'disabled'>>;
   runUnreadMessagesSync?(): Promise<SafeResult<{ checkedCount: number; notifiedCount: number }>>;

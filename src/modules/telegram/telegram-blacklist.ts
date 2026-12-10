@@ -5,6 +5,7 @@ import type { BotContext } from './telegram-wizards.ts';
 
 export const BOT_MENU_COMMANDS: readonly BotCommand[] = [
   { command: 'menu', description: '📋 Главное меню и статус' },
+  { command: 'sniper', description: '🎯 Снайпер-режим, очередь и бюджет' },
   { command: 'status', description: '📊 Краткий отчет по откликам' },
   { command: 'settings', description: '⚙️ Настройки автоматизации и ИИ' },
   { command: 'blacklist', description: '🚫 Черный список компаний' },
@@ -26,12 +27,20 @@ export function buildAutomationSettingsText(configStore: IConfigStore): string {
   const skipForeign = configStore.isSkipForeignVacanciesEnabled?.().data ?? true;
   const tgChannelEnabled = configStore.isTgChannelEnabled?.().data ?? true;
   const tgChannels = configStore.getTgJobChannels?.().data ?? ['https://t.me/node_js_jobs_vakansii'];
+  const sniperMode =
+    configStore.isSniperModeEnabled?.().data ??
+    (configStore.get('SNIPER_MODE').data !== 'false');
+  const sniperDryRun =
+    configStore.isSniperDryRunEnabled?.().data ??
+    (configStore.get('SNIPER_DRY_RUN').data === 'true');
 
   return [
     '⚙️ <b>Настройки автоматизации и ИИ</b>',
     '',
     `<b>Режим одобрения откликов:</b> ${mode === 'manual' ? '🖐 Ручной (через карточки)' : '⚡ Автоматический (сразу в HH)'}`,
     `<b>Минимальный порог совпадения ИИ:</b> ${minScore}/100`,
+    `<b>Снайпер-режим:</b> ${sniperMode ? '🟢 Включен' : '⚪ Выключен'}`,
+    `<b>Dry-Run снайпера:</b> ${sniperDryRun ? '🧪 Включен (без отправки)' : '⚪ Выключен'}`,
     `<b>Автоподнятие резюме:</b> ${autoBump ? '🟢 Включено' : '⚪ Выключено'}`,
     `<b>Автоответы на анкеты работодателей:</b> ${answerQ ? '🟢 Включено' : '⚪ Выключено'}`,
     `<b>Пропуск вакансий в других странах:</b> ${skipForeign ? '🟢 Включено' : '⚪ Выключено'}`,
@@ -46,10 +55,20 @@ export function buildAutomationSettingsKeyboard(configStore: IConfigStore): Inli
   const answerQ = configStore.isAnswerQuestionsEnabled().data ?? true;
   const skipForeign = configStore.isSkipForeignVacanciesEnabled?.().data ?? true;
   const tgChannelEnabled = configStore.isTgChannelEnabled?.().data ?? true;
+  const sniperMode =
+    configStore.isSniperModeEnabled?.().data ??
+    (configStore.get('SNIPER_MODE').data !== 'false');
+  const sniperDryRun =
+    configStore.isSniperDryRunEnabled?.().data ??
+    (configStore.get('SNIPER_DRY_RUN').data === 'true');
 
   return new InlineKeyboard()
     .text(`🎯 Мин. порог оценки ИИ (${minScore}/100)`, 'settings:min_score').row()
     .text(`⚙️ Режим: ${mode === 'manual' ? '🖐 Ручное одобрение' : '⚡ Полный автомат'}`, 'settings:toggle_approval_mode').row()
+    .text(`🎯 Снайпер-режим: ${sniperMode ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`, 'settings:toggle_sniper_mode').row()
+    .text(`🧪 Dry-Run снайпера: ${sniperDryRun ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`, 'settings:toggle_sniper_dry_run').row()
+    .text('⚙️ Настройки снайпера', 'menu:sniper_settings')
+    .text('🎯 Очередь снайпера', 'sniper:refresh').row()
     .text(`⬆️ Автоподнятие резюме: ${autoBump ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`, 'settings:toggle_auto_bump').row()
     .text(`❓ Автоответы на анкеты: ${answerQ ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`, 'settings:toggle_answer_questions').row()
     .text(`🌍 Пропуск вакансий за рубежом: ${skipForeign ? '🟢 ВКЛ' : '⚪ ВЫКЛ'}`, 'settings:toggle_skip_foreign').row()

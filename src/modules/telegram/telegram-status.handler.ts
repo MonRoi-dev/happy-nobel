@@ -117,7 +117,7 @@ export function queryCompactStatusReport(
   );
 
   const todayApplied = countTodayAppliedRecords(db);
-  const dailyLimit = configStore.getDailyLimit().data ?? 50;
+  const dailyLimit = configStore.getDailyLimit().data ?? 20;
 
   const totalApplied = appliedRows.length;
   const invitations = appliedRows.filter((r) => r.status === 'invitation').length;
