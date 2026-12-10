@@ -1,4 +1,9 @@
-import type { IConfigStore } from '../config-store/index.ts';
+import type {
+  IConfigStore,
+  LlmProviderSetting,
+} from '../config-store/config-store.service.ts';
+
+export type { LlmProviderSetting };
 
 export const DEFAULT_OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 export const DEFAULT_OLLAMA_MODEL = 'gemma4:64k';
@@ -6,6 +11,7 @@ export const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
 export const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-super-vl-120b-a12b';
 
 export interface EffectiveLlmConfig {
+  readonly provider: LlmProviderSetting;
   readonly baseUrl: string;
   readonly model: string;
   readonly apiKey: string | null;
@@ -55,6 +61,24 @@ export function resolveLlmApiKey(configStore: IConfigStore): string | null {
   return null;
 }
 
+export function resolveLlmProvider(configStore: IConfigStore): LlmProviderSetting {
+  const stored = (configStore.get('LLM_PROVIDER').data ?? '').trim().toLowerCase();
+  if (stored === 'ollama' || stored === 'openai_compat') {
+    return stored;
+  }
+
+  const envProvider = (process.env.LLM_PROVIDER ?? '').trim().toLowerCase();
+  if (envProvider === 'ollama' || envProvider === 'openai_compat' || envProvider === 'auto') {
+    return envProvider;
+  }
+
+  if (stored === 'auto') {
+    return 'auto';
+  }
+
+  return 'auto';
+}
+
 export function isOpenAiCompatibleEndpoint(baseUrl: string, apiKey: string | null): boolean {
   if (apiKey && apiKey.trim().length > 0) {
     return true;
@@ -67,7 +91,7 @@ export function isOpenAiCompatibleEndpoint(baseUrl: string, apiKey: string | nul
 }
 
 export function resolveEffectiveLlmConfig(configStore: IConfigStore): EffectiveLlmConfig {
-  const apiKey = resolveLlmApiKey(configStore);
+  const provider = resolveLlmProvider(configStore);
   const storedBaseUrl = (configStore.get('LLM_BASE_URL').data ?? '').trim();
   const storedModel = (configStore.get('LLM_MODEL_NAME').data ?? '').trim();
   const envBaseUrl = process.env.LLM_BASE_URL?.trim() ?? '';
@@ -75,6 +99,28 @@ export function resolveEffectiveLlmConfig(configStore: IConfigStore): EffectiveL
 
   const isDefaultOllamaUrl = !storedBaseUrl || storedBaseUrl === DEFAULT_OLLAMA_BASE_URL;
   const isDefaultOllamaModel = !storedModel || storedModel === DEFAULT_OLLAMA_MODEL;
+
+  if (provider === 'ollama') {
+    return {
+      provider,
+      baseUrl: isDefaultOllamaUrl ? (envBaseUrl || DEFAULT_OLLAMA_BASE_URL) : storedBaseUrl,
+      model: isDefaultOllamaModel ? (envModel || DEFAULT_OLLAMA_MODEL) : storedModel,
+      apiKey: null,
+      isOpenAiCompat: false,
+    };
+  }
+
+  const apiKey = resolveLlmApiKey(configStore);
+
+  if (provider === 'openai_compat') {
+    return {
+      provider,
+      baseUrl: isDefaultOllamaUrl ? (envBaseUrl || DEFAULT_NVIDIA_BASE_URL) : storedBaseUrl,
+      model: isDefaultOllamaModel ? (envModel || DEFAULT_NVIDIA_MODEL) : storedModel,
+      apiKey,
+      isOpenAiCompat: true,
+    };
+  }
 
   let baseUrl = storedBaseUrl || DEFAULT_OLLAMA_BASE_URL;
   let model = storedModel || DEFAULT_OLLAMA_MODEL;
@@ -96,6 +142,7 @@ export function resolveEffectiveLlmConfig(configStore: IConfigStore): EffectiveL
   }
 
   return {
+    provider,
     baseUrl,
     model,
     apiKey,

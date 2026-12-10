@@ -61,12 +61,14 @@ export interface PlaywrightBrowserDriver {
   loginAndScrapeResume(sessionDir: string): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   startHeadlessOtpLogin?(
     sessionDir: string,
-    credential: string
+    credential: string,
+    options?: { readonly onSessionClosed?: () => void }
   ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>>;
   submitHeadlessOtpCode?(
     code: string
   ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   cancelHeadlessOtpLogin?(): Promise<void>;
+  hasActiveOtpSession?(): boolean;
   loginWithCookie?(
     sessionDir: string,
     rawCookieInput: string
@@ -367,9 +369,14 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
     }
   }
 
+  public hasActiveOtpSession(): boolean {
+    return this.headlessOtpManager.hasActiveSession();
+  }
+
   public async startHeadlessOtpLogin(
     sessionDir: string,
-    credential: string
+    credential: string,
+    options?: { readonly onSessionClosed?: () => void }
   ): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>> {
     await this.closeWarmSession();
     if (this.warmClosingPromise) {
@@ -381,6 +388,7 @@ export class DefaultPlaywrightBrowserDriver implements PlaywrightBrowserDriver {
       webBaseUrl: this.webBaseUrl,
       credential,
       launchPersistentContext: (dir, opts) => this.launchPersistentContext(dir, opts),
+      onSessionClosed: options?.onSessionClosed,
     });
   }
 

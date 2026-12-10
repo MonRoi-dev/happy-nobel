@@ -20,6 +20,7 @@ export interface HealthSnapshot {
   readonly checks: {
     readonly sqliteOk: boolean;
     readonly sqliteLatencyMs: number;
+    readonly ready: boolean;
     readonly telegramRunning: boolean;
     readonly hhLoggedIn: boolean;
     readonly autoApplyEnabled: boolean;
@@ -41,6 +42,7 @@ export interface HealthServerDeps {
   readonly configStore: IConfigStore;
   readonly isAwaitingCaptcha?: () => boolean;
   readonly isTelegramRunning?: () => boolean;
+  readonly isReady?: () => boolean;
   readonly host?: string;
   readonly port?: number;
   readonly thermalZonePath?: string;
@@ -155,6 +157,7 @@ export class HealthServerService implements IHealthServerService {
     }
     const sqliteLatencyMs = Math.round((performance.now() - dbStart) * 100) / 100;
 
+    const ready = this.deps.isReady?.() ?? true;
     const hhLoggedIn = this.deps.configStore.get('HH_IS_LOGGED_IN').data === 'true';
     const autoApplyEnabled = this.deps.configStore.get('AUTO_APPLY_ENABLED').data === 'true';
     const awaitingCaptcha = this.deps.isAwaitingCaptcha?.() ?? false;
@@ -169,7 +172,7 @@ export class HealthServerService implements IHealthServerService {
     const diskFreeGb = readRootDiskFreeGb();
 
     let status: HealthStatusLevel = 'ok';
-    if (!sqliteOk) {
+    if (!sqliteOk || !ready) {
       status = 'error';
     } else if (
       !telegramRunning ||
@@ -188,6 +191,7 @@ export class HealthServerService implements IHealthServerService {
       checks: {
         sqliteOk,
         sqliteLatencyMs,
+        ready,
         telegramRunning,
         hhLoggedIn,
         autoApplyEnabled,

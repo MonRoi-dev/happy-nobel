@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -14,10 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 24
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '24'
+          node-version-file: '.nvmrc'
           cache: 'npm'
 
       - name: Install dependencies
@@ -27,7 +34,25 @@ jobs:
         run: npm run typecheck
 
       - name: Run test suite
-        run: node --test test/*.test.ts src/**/*.test.ts
+        run: node --test 'test/*.test.ts' 'src/**/*.test.ts'
 
       - name: Validate shell scripts syntax
         run: bash -n scripts/server-deploy.sh scripts/server-watchdog.sh scripts/deploy-remote.sh
+
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: pip install -r scripts/hh-scraper/requirements.txt pytest
+
+      - name: Run Python tests
+        run: pytest -v scripts/hh-scraper/tests

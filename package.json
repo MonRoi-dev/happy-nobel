@@ -7,8 +7,12 @@
     "start": "node --env-file-if-exists=.env src/main.ts",
     "deploy": "bash scripts/deploy-remote.sh",
     "typecheck": "tsgo --noEmit",
+    "test": "node --test 'test/*.test.ts' 'src/**/*.test.ts'",
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push"
+  },
+  "engines": {
+    "node": ">=22 <23"
   },
   "dependencies": {
     "@grammyjs/conversations": "^2.0.1",

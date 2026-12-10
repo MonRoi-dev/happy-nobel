@@ -135,4 +135,45 @@ describe('HealthServerService, /health formatting, and snapshots retention', () 
       fs.rmSync(tmpSnapshots, { recursive: true, force: true });
     }
   });
+
+  it('returns 503 error with checks.ready === false when isReady returns false, and 200 ok when ready becomes true', async () => {
+    const dbCtx = createDatabaseContext(':memory:');
+    const configStore = new ConfigStoreService(dbCtx.db);
+    configStore.ensureDefaults();
+
+    let ready = false;
+    const health = new HealthServerService({
+      dbContext: dbCtx,
+      configStore,
+      host: '127.0.0.1',
+      port: 0,
+      gitSha: 'ready123',
+      thermalZonePath: '/nonexistent/thermal/file',
+      isReady: () => ready,
+    });
+
+    try {
+      const started = await health.start();
+      assert.equal(started.error, null);
+      const port = started.data!;
+
+      const unreadyRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+      assert.equal(unreadyRes.status, 503);
+      const unreadyBody = (await unreadyRes.json()) as HealthSnapshot;
+      assert.equal(unreadyBody.status, 'error');
+      assert.equal(unreadyBody.checks.ready, false);
+      assert.equal(unreadyBody.checks.sqliteOk, true);
+
+      ready = true;
+      const readyRes = await fetch(`http://127.0.0.1:${port}/healthz`);
+      assert.equal(readyRes.status, 200);
+      const readyBody = (await readyRes.json()) as HealthSnapshot;
+      assert.equal(readyBody.status, 'ok');
+      assert.equal(readyBody.checks.ready, true);
+    } finally {
+      await health.stop();
+      dbCtx.close();
+    }
+  });
 });
+

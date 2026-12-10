@@ -12,3 +12,5 @@ __pycache__/
 openapi.yml*
 *.jsonl
 logs/
+scripts/hh-scraper/.venv/
+.pytest_cache/

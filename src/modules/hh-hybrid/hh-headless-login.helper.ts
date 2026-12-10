@@ -23,6 +23,28 @@ function defaultCookieExpires(): number {
   return Math.floor(Date.now() / 1000) + DEFAULT_COOKIE_TTL_SEC;
 }
 
+const COOKIE_TOKEN_NAME_REGEX = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const COOKIE_HEADER_ATTRIBUTES = new Set([
+  'domain',
+  'path',
+  'expires',
+  'max-age',
+  'samesite',
+  'secure',
+  'httponly',
+  'priority',
+  'partitioned',
+]);
+
+function isAllowedHhDomain(rawDomain: string): boolean {
+  const lower = rawDomain.trim().toLowerCase();
+  if (!lower || lower.startsWith('..') || !/^[a-z0-9.-]+$/.test(lower)) {
+    return false;
+  }
+  const normalizedDomain = lower.startsWith('.') ? lower.slice(1) : lower;
+  return normalizedDomain === 'hh.ru' || normalizedDomain.endsWith('.hh.ru');
+}
+
 export function parseHhCookiesInput(raw: string): ParsedHhCookie[] {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -46,16 +68,19 @@ export function parseHhCookiesInput(raw: string): ParsedHhCookie[] {
       }
       const cookies: ParsedHhCookie[] = [];
       for (const item of parsed) {
+        if (!item || typeof item !== 'object') {
+          continue;
+        }
         if (typeof item.name !== 'string' || typeof item.value !== 'string') {
           continue;
         }
         const name = item.name.trim();
         const value = item.value.trim();
-        if (!name || !value) {
+        if (!name || !value || /[\r\n]/.test(name) || /[\r\n]/.test(value)) {
           continue;
         }
         const rawDomain = typeof item.domain === 'string' && item.domain.trim() ? item.domain.trim() : '.hh.ru';
-        if (!rawDomain.includes('hh.ru')) {
+        if (!isAllowedHhDomain(rawDomain)) {
           continue;
         }
         const rawExp =
@@ -67,7 +92,7 @@ export function parseHhCookiesInput(raw: string): ParsedHhCookie[] {
         cookies.push({
           name,
           value,
-          domain: rawDomain,
+          domain: rawDomain.toLowerCase(),
           path: typeof item.path === 'string' && item.path.startsWith('/') ? item.path : '/',
           secure: typeof item.secure === 'boolean' ? item.secure : true,
           httpOnly: typeof item.httpOnly === 'boolean' ? item.httpOnly : name === 'hhtoken',
@@ -81,17 +106,41 @@ export function parseHhCookiesInput(raw: string): ParsedHhCookie[] {
     }
   }
 
-  const cleanedHeader = trimmed.replace(/^cookie\s*:\s*/i, '');
+  if (trimmed.startsWith('{')) {
+    return [];
+  }
+
+  const cleanedHeader = trimmed.replace(/^(?:set-)?cookie\s*:\s*/i, '');
   if (cleanedHeader.includes('=')) {
+    if (/[\r\n]/.test(cleanedHeader)) {
+      return [];
+    }
     const cookies: ParsedHhCookie[] = [];
     for (const part of cleanedHeader.split(';')) {
-      const idx = part.indexOf('=');
+      const segment = part.trim();
+      if (!segment) {
+        continue;
+      }
+      const idx = segment.indexOf('=');
       if (idx <= 0) {
         continue;
       }
-      const name = part.slice(0, idx).trim();
-      const value = part.slice(idx + 1).trim();
+      const name = segment.slice(0, idx).trim();
+      let value = segment.slice(idx + 1).trim();
+      if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+        value = value.slice(1, -1).trim();
+      }
       if (!name || !value) {
+        continue;
+      }
+      const lowerName = name.toLowerCase();
+      if (COOKIE_HEADER_ATTRIBUTES.has(lowerName)) {
+        if (lowerName === 'domain' && !isAllowedHhDomain(value)) {
+          return [];
+        }
+        continue;
+      }
+      if (!COOKIE_TOKEN_NAME_REGEX.test(name)) {
         continue;
       }
       cookies.push({
@@ -138,13 +187,34 @@ interface ActiveOtpSession {
   readonly context: BrowserContext;
   readonly page: Page;
   readonly sessionDir: string;
-  readonly timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>;
+  readonly ttlMs: number;
+  readonly onSessionClosed?: () => void;
 }
 
 const OTP_SESSION_TTL_MS = 5 * 60_000;
+const OTP_INPUT_SELECTOR =
+  'input[data-qa="applicant-login-input-otp"], input[name="otp"], input[autocomplete="one-time-code"]';
 
 export class HeadlessHhOtpLoginManager {
   private activeSession: ActiveOtpSession | null = null;
+  private readonly defaultTtlMs: number;
+
+  constructor(defaultTtlMs = OTP_SESSION_TTL_MS) {
+    this.defaultTtlMs = defaultTtlMs;
+  }
+
+  public hasActiveSession(): boolean {
+    return this.activeSession !== null;
+  }
+
+  private createSessionTimer(ttlMs: number): ReturnType<typeof setTimeout> {
+    const timer = setTimeout(() => {
+      void this.cancel();
+    }, ttlMs);
+    timer.unref?.();
+    return timer;
+  }
 
   public async cancel(): Promise<void> {
     const session = this.activeSession;
@@ -153,7 +223,15 @@ export class HeadlessHhOtpLoginManager {
       return;
     }
     clearTimeout(session.timer);
-    await session.context.close().catch(() => undefined);
+    try {
+      await session.context.close().catch(() => undefined);
+    } finally {
+      try {
+        session.onSessionClosed?.();
+      } catch {
+        // Ignore cleanup callback errors
+      }
+    }
   }
 
   public async startOtpLogin(params: {
@@ -164,6 +242,9 @@ export class HeadlessHhOtpLoginManager {
       sessionDir: string,
       options?: { headless?: boolean; viewport?: { width: number; height: number } }
     ) => Promise<BrowserContext>;
+    readonly onSessionClosed?: () => void;
+    readonly ttlMs?: number;
+    readonly otpWaitTimeoutMs?: number;
   }): Promise<SafeResult<{ step: 'otp_sent'; method: 'email' | 'phone' }>> {
     const credential = params.credential.trim();
     if (credential.length < 5) {
@@ -200,6 +281,7 @@ export class HeadlessHhOtpLoginManager {
           .waitFor({ state: 'visible', timeout: 10_000 });
       }
 
+      let loginInput: ReturnType<Page['locator']> | null = null;
       if (isEmail) {
         const emailTab = page
           .locator('[data-qa^="credential-type-email"], [data-qa^="credential-type-EMAIL"], label:has-text("Почта"), button:has-text("Почта")')
@@ -215,6 +297,7 @@ export class HeadlessHhOtpLoginManager {
           .first();
         await emailInput.waitFor({ state: 'visible', timeout: 8000 });
         await emailInput.fill(credential);
+        loginInput = emailInput;
       } else {
         const phoneTab = page
           .locator('[data-qa^="credential-type-phone"], [data-qa^="credential-type-PHONE"], label:has-text("Телефон"), button:has-text("Телефон")')
@@ -230,14 +313,16 @@ export class HeadlessHhOtpLoginManager {
           .first();
         await phoneInput.waitFor({ state: 'visible', timeout: 8000 });
         await phoneInput.fill(normalizeRuPhoneForHhInput(credential));
+        loginInput = phoneInput;
       }
 
+      const initialUrl = typeof page.url === 'function' ? page.url() : '';
       const submitBtn = page
         .locator('button[data-qa="submit-button"], button[type="submit"], button:has-text("Дальше")')
         .first();
       await submitBtn.click({ timeout: 5000 });
 
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + (params.otpWaitTimeoutMs ?? 10_000);
       while (Date.now() < deadline) {
         await page.waitForTimeout(500);
 
@@ -247,19 +332,43 @@ export class HeadlessHhOtpLoginManager {
           return { data: null, error: 'CAPTCHA_REQUIRED' };
         }
 
-        const otpInput = page
-          .locator(
-            'input[data-qa="applicant-login-input-otp"], input[name="otp"], input[autocomplete="one-time-code"], input[inputmode="numeric"]'
-          )
-          .first();
+        const otpInput = page.locator(OTP_INPUT_SELECTOR).first();
         if ((await otpInput.count().catch(() => 0)) > 0 && (await otpInput.isVisible().catch(() => false))) {
-          const timer = setTimeout(() => {
-            void this.cancel();
-          }, OTP_SESSION_TTL_MS);
-          timer.unref?.();
-          this.activeSession = { context, page, sessionDir: params.sessionDir, timer };
-          logger.info(`Код подтверждения HH.ru запрошен (${isEmail ? 'email' : 'phone'}).`);
-          return { data: { step: 'otp_sent', method: isEmail ? 'email' : 'phone' }, error: null };
+          const currentUrl = typeof page.url === 'function' ? page.url() : initialUrl;
+          const urlChanged = currentUrl !== initialUrl;
+          const loginStillVisible = loginInput
+            ? await loginInput.isVisible().catch(() => false)
+            : false;
+
+          let matchedExplicitOtpSelector = false;
+          if (typeof otpInput.getAttribute === 'function') {
+            const [qa, name, autocomplete] = await Promise.all([
+              otpInput.getAttribute('data-qa').catch(() => null),
+              otpInput.getAttribute('name').catch(() => null),
+              otpInput.getAttribute('autocomplete').catch(() => null),
+            ]);
+            matchedExplicitOtpSelector =
+              Boolean(qa && qa.includes('otp')) ||
+              name === 'otp' ||
+              autocomplete === 'one-time-code';
+          } else {
+            matchedExplicitOtpSelector = true;
+          }
+
+          if (!loginInput || urlChanged || !loginStillVisible || matchedExplicitOtpSelector) {
+            const ttlMs = params.ttlMs ?? this.defaultTtlMs;
+            const timer = this.createSessionTimer(ttlMs);
+            this.activeSession = {
+              context,
+              page,
+              sessionDir: params.sessionDir,
+              timer,
+              ttlMs,
+              onSessionClosed: params.onSessionClosed,
+            };
+            logger.info(`Код подтверждения HH.ru запрошен (${isEmail ? 'email' : 'phone'}).`);
+            return { data: { step: 'otp_sent', method: isEmail ? 'email' : 'phone' }, error: null };
+          }
         }
 
         const errorLocator = page
@@ -296,24 +405,26 @@ export class HeadlessHhOtpLoginManager {
       webBaseUrl: string
     ) => Promise<{ hhResumeTitle: string; resumeRawText: string }>;
     readonly isLoginPage: (text: string) => boolean;
+    readonly confirmTimeoutMs?: number;
   }): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
     const session = this.activeSession;
     if (!session) {
       return { data: null, error: 'Сессия ввода кода истекла. Начните вход заново.' };
     }
 
+    clearTimeout(session.timer);
+
     const cleanCode = params.code.replace(/\D/g, '').trim();
     if (cleanCode.length < 4) {
+      if (this.activeSession === session) {
+        session.timer = this.createSessionTimer(session.ttlMs);
+      }
       return { data: null, error: 'Код подтверждения должен содержать минимум 4 цифры.' };
     }
 
     const { page } = session;
     try {
-      const otpInput = page
-        .locator(
-          'input[data-qa="applicant-login-input-otp"], input[name="otp"], input[autocomplete="one-time-code"], input[inputmode="numeric"]'
-        )
-        .first();
+      const otpInput = page.locator(OTP_INPUT_SELECTOR).first();
       await otpInput.waitFor({ state: 'visible', timeout: 5000 });
       await otpInput.fill(cleanCode);
 
@@ -326,7 +437,7 @@ export class HeadlessHhOtpLoginManager {
         await confirmBtn.click({ timeout: 3000 }).catch(() => undefined);
       }
 
-      const deadline = Date.now() + 12_000;
+      const deadline = Date.now() + (params.confirmTimeoutMs ?? 12_000);
       while (Date.now() < deadline) {
         await page.waitForTimeout(500);
         const currentUrl = page.url();
@@ -344,12 +455,15 @@ export class HeadlessHhOtpLoginManager {
         if ((await errorLocator.count().catch(() => 0)) > 0 && (await errorLocator.isVisible().catch(() => false))) {
           const errText = (await errorLocator.innerText().catch(() => '')).trim();
           if (errText) {
+            if (this.activeSession === session) {
+              session.timer = this.createSessionTimer(session.ttlMs);
+            }
             return { data: null, error: errText };
           }
         }
       }
 
-      if (page.url().includes('/account/login')) {
+      if (page.url().includes('/account/login') || page.url().includes('/account/signup')) {
         await this.cancel();
         return { data: null, error: 'Не удалось подтвердить код HH.ru. Попробуйте снова или используйте Cookie (hhtoken).' };
       }

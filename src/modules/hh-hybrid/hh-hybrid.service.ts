@@ -67,6 +67,7 @@ export interface IHhHybridService {
     code: string
   ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
   cancelHeadlessOtpLogin?(): Promise<void>;
+  isOtpLoginActive?(): boolean;
   loginWithCookie?(
     rawCookieInput: string
   ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>>;
@@ -98,6 +99,7 @@ export class HhHybridService implements IHhHybridService {
   private readonly sessionDir: string;
   private readonly browserDriver: PlaywrightBrowserDriver;
   private isInteractiveLoginActive = false;
+  private otpLoginActive = false;
   private browserMutexPromise: Promise<void> = Promise.resolve();
 
   constructor(configStore: IConfigStore, db: AppDatabase, options?: HhHybridOptions) {
@@ -114,6 +116,10 @@ export class HhHybridService implements IHhHybridService {
       );
   }
 
+  public isOtpLoginActive(): boolean {
+    return this.otpLoginActive || Boolean(this.browserDriver.hasActiveOtpSession?.());
+  }
+
   public async closeWarmSession(): Promise<void> {
     if (this.browserDriver.closeWarmSession) {
       await this.browserDriver.closeWarmSession();
@@ -123,6 +129,9 @@ export class HhHybridService implements IHhHybridService {
   public async loginInteractive(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
     if (this.isInteractiveLoginActive) {
       return { data: null, error: 'Окно входа в HH.ru уже открыто. Завершите авторизацию в браузере.' };
+    }
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
     }
 
     this.isInteractiveLoginActive = true;
@@ -149,9 +158,29 @@ export class HhHybridService implements IHhHybridService {
     if (!this.browserDriver.startHeadlessOtpLogin) {
       return { data: null, error: 'Headless OTP login is not supported by driver' };
     }
-    return this.runWithBrowserLock(() =>
-      this.browserDriver.startHeadlessOtpLogin!(this.sessionDir, credential)
-    );
+    if (this.isInteractiveLoginActive || this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер уже занят входом в HH.ru.' };
+    }
+
+    this.otpLoginActive = true;
+    let succeeded = false;
+    try {
+      return await this.runWithBrowserLock(async () => {
+        const result = await this.browserDriver.startHeadlessOtpLogin!(this.sessionDir, credential, {
+          onSessionClosed: () => {
+            this.otpLoginActive = false;
+          },
+        });
+        if (!result.error && result.data) {
+          succeeded = true;
+        }
+        return result;
+      });
+    } finally {
+      if (!succeeded) {
+        this.otpLoginActive = Boolean(this.browserDriver.hasActiveOtpSession?.());
+      }
+    }
   }
 
   public async submitHeadlessOtpCode(
@@ -160,20 +189,50 @@ export class HhHybridService implements IHhHybridService {
     if (!this.browserDriver.submitHeadlessOtpCode) {
       return { data: null, error: 'Headless OTP login is not supported by driver' };
     }
-    return this.runWithBrowserLock(async () => {
-      const result = await this.browserDriver.submitHeadlessOtpCode!(code);
-      if (result.error || !result.data) {
-        return { data: null, error: result.error ?? 'Не удалось подтвердить код HH.ru' };
+    let outcome: SafeResult<{ hhResumeTitle: string; resumeRawText: string }> | null = null;
+    let threw = false;
+    try {
+      outcome = await this.runWithBrowserLock(async () => {
+        const result = await this.browserDriver.submitHeadlessOtpCode!(code);
+        if (result.error || !result.data) {
+          return { data: null, error: result.error ?? 'Не удалось подтвердить код HH.ru' };
+        }
+        this.configStore.set('HH_IS_LOGGED_IN', 'true');
+        this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
+        return { data: result.data, error: null };
+      });
+      return outcome;
+    } catch (err) {
+      threw = true;
+      throw err;
+    } finally {
+      if (typeof this.browserDriver.hasActiveOtpSession === 'function') {
+        this.otpLoginActive = this.browserDriver.hasActiveOtpSession();
+      } else if (threw || (outcome && !outcome.error && outcome.data)) {
+        this.otpLoginActive = false;
+      } else {
+        const errText = outcome?.error ?? '';
+        const isTerminalError =
+          errText === 'CAPTCHA_REQUIRED' ||
+          errText === 'HH_SESSION_NOT_LOGGED_IN' ||
+          errText === 'ABORTED_BROWSER_CLOSED' ||
+          errText.includes('истекла') ||
+          errText.includes('Не удалось подтвердить код HH.ru') ||
+          /closed/i.test(errText);
+        if (isTerminalError) {
+          this.otpLoginActive = false;
+        }
       }
-      this.configStore.set('HH_IS_LOGGED_IN', 'true');
-      this.saveUserProfile(result.data.hhResumeTitle, result.data.resumeRawText);
-      return { data: result.data, error: null };
-    });
+    }
   }
 
   public async cancelHeadlessOtpLogin(): Promise<void> {
-    if (this.browserDriver.cancelHeadlessOtpLogin) {
-      await this.browserDriver.cancelHeadlessOtpLogin();
+    try {
+      if (this.browserDriver.cancelHeadlessOtpLogin) {
+        await this.browserDriver.cancelHeadlessOtpLogin();
+      }
+    } finally {
+      this.otpLoginActive = false;
     }
   }
 
@@ -182,6 +241,9 @@ export class HhHybridService implements IHhHybridService {
   ): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
     if (!this.browserDriver.loginWithCookie) {
       return { data: null, error: 'Cookie login is not supported by driver' };
+    }
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
     }
     return this.runWithBrowserLock(async () => {
       const result = await this.browserDriver.loginWithCookie!(this.sessionDir, rawCookieInput);
@@ -203,6 +265,9 @@ export class HhHybridService implements IHhHybridService {
   }
 
   public async checkAuthStatus(): Promise<SafeResult<{ hhResumeTitle: string; resumeRawText: string }>> {
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
     return this.runWithBrowserLock(async () => {
       const driver = this.browserDriver;
       const verifyFn = driver.verifySessionAndScrapeResume
@@ -257,6 +322,9 @@ export class HhHybridService implements IHhHybridService {
     if (this.isInteractiveLoginActive) {
       return { data: null, error: 'Браузер занят интерактивным входом пользователя.' };
     }
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
 
     return this.runWithBrowserLock(async () => {
       return this.browserDriver.searchVacanciesInBrowser(this.sessionDir, parsedQuery.data);
@@ -272,6 +340,9 @@ export class HhHybridService implements IHhHybridService {
     if (this.isInteractiveLoginActive) {
       return { data: null, error: 'Браузер занят интерактивным входом пользователя.' };
     }
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
 
     return this.runWithBrowserLock(async () => {
       return this.browserDriver.scrapeVacancyDetailsInBrowser(this.sessionDir, trimmedId);
@@ -282,6 +353,10 @@ export class HhHybridService implements IHhHybridService {
     const parsedInput = ApplyToVacancyInputSchema.safeParse(input);
     if (!parsedInput.success) {
       return { data: null, error: parsedInput.error.issues[0]?.message ?? 'Invalid application payload' };
+    }
+
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
     }
 
     if (this.configStore.get('HH_IS_LOGGED_IN').data !== 'true') {
@@ -302,6 +377,10 @@ export class HhHybridService implements IHhHybridService {
   }
 
   public async syncNegotiations(): Promise<SafeResult<SyncNegotiationsSummary>> {
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
+
     if (this.configStore.get('HH_IS_LOGGED_IN').data !== 'true') {
       return { data: null, error: 'Сессия HH.ru не авторизована.' };
     }
@@ -335,6 +414,10 @@ export class HhHybridService implements IHhHybridService {
   }
 
   public async bumpResume(): Promise<SafeResult<'bumped' | 'not_ready'>> {
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
+
     if (this.configStore.get('HH_IS_LOGGED_IN').data !== 'true') {
       return { data: null, error: 'Сессия HH.ru не авторизована. Сначала выполните вход через браузер.' };
     }
@@ -355,6 +438,9 @@ export class HhHybridService implements IHhHybridService {
   public async runWithSession<T>(
     task: (sessionDir: string) => Promise<SafeResult<T>>
   ): Promise<SafeResult<T>> {
+    if (this.isOtpLoginActive()) {
+      return { data: null, error: 'Браузер занят входом по коду HH.ru.' };
+    }
     if (this.configStore.get('HH_IS_LOGGED_IN').data !== 'true') {
       return { data: null, error: 'Сессия HH.ru не авторизована.' };
     }
