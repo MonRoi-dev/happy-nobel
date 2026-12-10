@@ -32,6 +32,7 @@ export const searchFilters = sqliteTable('search_filters', {
   areaId: text('areaId'),
   schedule: text('schedule'),
   salaryFrom: integer('salaryFrom'),
+  isActive: integer('isActive', { mode: 'boolean' }).notNull().default(true),
 });
 
 export const companyBlacklist = sqliteTable('company_blacklist', {
@@ -154,3 +155,55 @@ export const taskQueue = sqliteTable('task_queue', {
 export type TaskQueueRecord = typeof taskQueue.$inferSelect;
 export type NewTaskQueueRecord = typeof taskQueue.$inferInsert;
 
+export const CANDIDATE_STATUSES = [
+  'new',
+  'rejected',
+  'shortlisted',
+  'scored',
+  'approval_pending',
+  'queued',
+  'applied',
+  'expired',
+  'failed',
+] as const;
+
+export type CandidateStatus = (typeof CANDIDATE_STATUSES)[number];
+
+export const vacancyCandidates = sqliteTable('vacancy_candidates', {
+  vacancyId: text('vacancy_id').primaryKey(),
+  searchKey: text('search_key').notNull(),
+  name: text('name').notNull(),
+  companyName: text('company_name').notNull(),
+  companyId: text('company_id'),
+  url: text('url').notNull(),
+  salaryFrom: integer('salary_from'),
+  salaryTo: integer('salary_to'),
+  currency: text('currency'),
+  gross: integer('gross', { mode: 'boolean' }),
+  experience: text('experience'),
+  workFormatsJson: text('work_formats_json'),
+  areaId: text('area_id'),
+  publishedAt: text('published_at').notNull(),
+  responsesCount: integer('responses_count'),
+  recruiterOnline: integer('recruiter_online', { mode: 'boolean' }),
+  hasTest: integer('has_test', { mode: 'boolean' }).notNull().default(false),
+  letterRequired: integer('letter_required', { mode: 'boolean' }).notNull().default(false),
+  employerRating: text('employer_rating'),
+  accredited: integer('accredited', { mode: 'boolean' }).notNull().default(false),
+  description: text('description'),
+  descriptionHash: text('description_hash'),
+  keySkillsJson: text('key_skills_json'),
+  chanceScore: integer('chance_score'),
+  fitScore: integer('fit_score'),
+  finalScore: integer('final_score'),
+  fitJson: text('fit_json'),
+  profileFingerprint: text('profile_fingerprint'),
+  status: text('status').notNull().default('new'),
+  statusReason: text('status_reason'),
+  telegramMessageId: integer('telegram_message_id'),
+  firstSeenAt: text('first_seen_at').notNull(),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export type VacancyCandidate = typeof vacancyCandidates.$inferSelect;
+export type NewVacancyCandidate = typeof vacancyCandidates.$inferInsert;

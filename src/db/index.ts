@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS "search_filters" (
   "excludedWords" TEXT,
   "areaId" TEXT,
   "schedule" TEXT,
-  "salaryFrom" INTEGER
+  "salaryFrom" INTEGER,
+  "isActive" INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS "company_blacklist" (
@@ -107,7 +108,70 @@ CREATE TABLE IF NOT EXISTS "task_queue" (
 );
 
 CREATE INDEX IF NOT EXISTS "idx_task_queue_status_priority_scheduled" ON "task_queue" ("status", "priority", "scheduled_for");
+
+CREATE TABLE IF NOT EXISTS "vacancy_candidates" (
+  "vacancy_id" TEXT PRIMARY KEY NOT NULL,
+  "search_key" TEXT NOT NULL,
+  "name" TEXT NOT NULL,
+  "company_name" TEXT NOT NULL,
+  "company_id" TEXT,
+  "url" TEXT NOT NULL,
+  "salary_from" INTEGER,
+  "salary_to" INTEGER,
+  "currency" TEXT,
+  "gross" INTEGER,
+  "experience" TEXT,
+  "work_formats_json" TEXT,
+  "area_id" TEXT,
+  "published_at" TEXT NOT NULL,
+  "responses_count" INTEGER,
+  "recruiter_online" INTEGER,
+  "has_test" INTEGER NOT NULL DEFAULT 0,
+  "letter_required" INTEGER NOT NULL DEFAULT 0,
+  "employer_rating" TEXT,
+  "accredited" INTEGER NOT NULL DEFAULT 0,
+  "description" TEXT,
+  "description_hash" TEXT,
+  "key_skills_json" TEXT,
+  "chance_score" INTEGER,
+  "fit_score" INTEGER,
+  "final_score" INTEGER,
+  "fit_json" TEXT,
+  "profile_fingerprint" TEXT,
+  "status" TEXT NOT NULL DEFAULT 'new',
+  "status_reason" TEXT,
+  "telegram_message_id" INTEGER,
+  "first_seen_at" TEXT NOT NULL,
+  "updated_at" TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS "idx_vacancy_candidates_status_score" ON "vacancy_candidates" ("status", "final_score" DESC);
+CREATE INDEX IF NOT EXISTS "idx_vacancy_candidates_published_at" ON "vacancy_candidates" ("published_at");
+CREATE INDEX IF NOT EXISTS "idx_vacancy_candidates_desc_hash" ON "vacancy_candidates" ("description_hash", "profile_fingerprint");
 `;
+
+export function ensureSearchFiltersColumns(sqlite: DatabaseSync): void {
+  const columns = sqlite
+    .prepare('PRAGMA table_info("search_filters")')
+    .all() as Array<{ name?: unknown }>;
+
+  const existingNames = new Set(
+    columns
+      .map((col) => (typeof col.name === 'string' ? col.name : ''))
+      .filter((name) => name.length > 0)
+  );
+
+  if (!existingNames.has('isActive')) {
+    sqlite.exec('ALTER TABLE "search_filters" ADD COLUMN "isActive" INTEGER NOT NULL DEFAULT 1;');
+  }
+}
+
+export function cleanupLegacyResumeFilter(sqlite: DatabaseSync): number {
+  const result = sqlite
+    .prepare('DELETE FROM "search_filters" WHERE LOWER(TRIM("queryText")) = \'resume-filter\'')
+    .run();
+  return Number(result.changes);
+}
 
 export function ensureUserProfileColumns(sqlite: DatabaseSync): void {
   const columns = sqlite
@@ -229,6 +293,7 @@ export function createDatabaseContext(customDbFileName = 'database.sqlite'): Dat
   }
 
   sqlite.exec(SCHEMA_BOOTSTRAP_SQL);
+  ensureSearchFiltersColumns(sqlite);
   ensureUserProfileColumns(sqlite);
   ensureApplicationRecordsColumns(sqlite);
   ensureNegotiationMessagesColumns(sqlite);

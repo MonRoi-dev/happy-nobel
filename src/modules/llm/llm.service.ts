@@ -9,7 +9,6 @@ import {
   isOpenAiCompatibleEndpoint,
   requestOpenAiChatCompletion,
   resolveEffectiveLlmConfig,
-  resolveLlmApiKey,
 } from './openai-compat.client.ts';
 
 const logger = createLogger('LLM');
@@ -20,6 +19,7 @@ export const CoverLetterInputSchema = z.object({
   companyName: z.string().trim().min(1, 'Company name is required'),
   vacancyDescription: z.string().trim().min(10, 'Vacancy description is too short'),
   customPromptRules: z.string().trim().optional().nullable(),
+  matchedMustHaves: z.array(z.string().trim()).optional(),
   temperature: z.number().min(0).max(2).optional(),
 });
 
@@ -47,6 +47,55 @@ export const VacancyEvaluationResponseSchema = z.object({
 });
 
 export type VacancyEvaluationResult = z.infer<typeof VacancyEvaluationResponseSchema>;
+
+export const VacancyFitInputSchema = z.object({
+  resumeRawText: z.string().trim().min(10, 'Resume text is too short'),
+  vacancyTitle: z.string().trim().min(1, 'Vacancy title is required'),
+  companyName: z.string().trim().min(1, 'Company name is required'),
+  vacancyDescription: z.string().trim().min(10, 'Vacancy description is too short'),
+  customPromptRules: z.string().trim().optional().nullable(),
+  keySkills: z.array(z.string().trim()).optional(),
+});
+
+export type VacancyFitInput = z.input<typeof VacancyFitInputSchema>;
+
+export const SniperSeniorityFitSchema = z.enum(['under', 'match', 'over']);
+export type SniperSeniorityFit = z.infer<typeof SniperSeniorityFitSchema>;
+
+export const VacancyFitResultSchema = z.object({
+  fitScore: z.number().int().min(0).max(100),
+  mustHaveMissing: z
+    .array(z.string().trim())
+    .default([])
+    .transform((items) => items.filter((item) => item.length > 0)),
+  matchedMustHaves: z
+    .array(z.string().trim())
+    .default([])
+    .transform((items) => items.filter((item) => item.length > 0)),
+  seniorityFit: SniperSeniorityFitSchema,
+  redFlags: z
+    .array(z.string().trim())
+    .default([])
+    .transform((items) => items.filter((item) => item.length > 0)),
+  reasoning: z.string().trim().min(3, 'Fit reasoning is required'),
+});
+
+export type VacancyFitResult = z.infer<typeof VacancyFitResultSchema>;
+
+export const ExtractedSniperExperienceSchema = z.enum([
+  'noExperience',
+  'between1And3',
+  'between3And6',
+  'moreThan6',
+]);
+
+export const ExtractedSniperProfileSchema = z.object({
+  experience: ExtractedSniperExperienceSchema.nullable().default(null),
+  minSalary: z.number().int().positive().nullable().default(null),
+  reasoning: z.string().trim().min(1, 'Profile extraction reasoning is required'),
+});
+
+export type ExtractedSniperProfile = z.infer<typeof ExtractedSniperProfileSchema>;
 
 export const EmployerQuestionItemSchema = z.object({
   id: z.string().trim().min(1),
@@ -180,6 +229,8 @@ export interface LlmHealthStatus {
 export interface ILlmService {
   generateCoverLetter(input: CoverLetterInput & { temperature?: number }): Promise<SafeResult<string>>;
   evaluateVacancy(input: VacancyEvaluationInput): Promise<SafeResult<VacancyEvaluationResult>>;
+  evaluateFit?(input: VacancyFitInput): Promise<SafeResult<VacancyFitResult>>;
+  extractProfilePreferences?(resumeRawText: string): Promise<SafeResult<ExtractedSniperProfile>>;
   answerEmployerQuestions(input: AnswerEmployerQuestionsInput): Promise<SafeResult<EmployerQuestionAnswer[]>>;
   checkHealth(): Promise<SafeResult<{ model: string; baseUrl: string }>>;
   inspectStatus(): Promise<SafeResult<LlmHealthStatus>>;
@@ -214,6 +265,72 @@ const VACANCY_EVALUATION_JSON_SCHEMA = {
   },
   required: ['matchScore', 'reasoning', 'coverLetter'],
 };
+
+const VACANCY_FIT_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    fitScore: { type: 'integer' },
+    mustHaveMissing: { type: 'array', items: { type: 'string' } },
+    matchedMustHaves: { type: 'array', items: { type: 'string' } },
+    seniorityFit: { type: 'string', enum: ['under', 'match', 'over'] },
+    redFlags: { type: 'array', items: { type: 'string' } },
+    reasoning: { type: 'string' },
+  },
+  required: [
+    'fitScore',
+    'mustHaveMissing',
+    'matchedMustHaves',
+    'seniorityFit',
+    'redFlags',
+    'reasoning',
+  ],
+};
+
+const SYSTEM_PROMPT_FIT = [
+  'Вы — строгий технический рецензент и снайпер-оценщик соответствия кандидата вакансии на HH.ru.',
+  'Ваша задача — объективно и строго оценить соответствие резюме кандидата требованиям вакансии. НЕ генерируйте сопроводительное письмо (coverLetter не нужен).',
+  '',
+  'ПРАВИЛА СТРОГОЙ СНАЙПЕР-ОЦЕНКИ:',
+  '1. fitScore (целое 0..100):',
+  '   - 85+ ТОЛЬКО если >= 80% обязательных требований закрыты реальным опытом из резюме (подтвержденный коммерческий стек, проекты и задачи).',
+  '   - 70-84 если основной стек совпадает, но есть заметные пробелы по части обязательных требований.',
+  '   - 45-69 если совпадение частичное или не хватает ключевых обязательных технологий.',
+  '   - 0-44 если другой стек, нерелевантная роль или критическое несоответствие.',
+  '2. matchedMustHaves: список конкретных обязательных требований из вакансии, подтвержденных реальным опытом в резюме.',
+  '3. mustHaveMissing: обязательно перечислите конкретные обязательные требования из вакансии, которых явно не хватает в резюме.',
+  '4. seniorityFit: "under" (уровень ниже требуемого), "match" (уровень соответствует), "over" (кандидат заметно переквалифицирован).',
+  '5. redFlags: обязательно перечислите обнаруженные красные флаги (несовпадение формата/локации, легаси, завышенные или токсичные требования, переработки и т.п.; если флагов нет — []).',
+  '6. reasoning: 1-3 емких предложения на русском языке с точным обоснованием оценки.',
+  '7. Верните ответ СТРОГО в формате JSON по заданной схеме.',
+].join('\n');
+
+const EXTRACTED_SNIPER_PROFILE_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    experience: {
+      type: ['string', 'null'],
+      enum: ['noExperience', 'between1And3', 'between3And6', 'moreThan6', null],
+    },
+    minSalary: { type: ['integer', 'null'] },
+    reasoning: { type: 'string' },
+  },
+  required: ['experience', 'minSalary', 'reasoning'],
+};
+
+const SYSTEM_PROMPT_PROFILE_PREFERENCES = [
+  'Вы — аналитик резюме. Извлеките из текста резюме кандидата категорию коммерческого опыта и желаемую минимальную зарплату.',
+  '',
+  'ПРАВИЛА:',
+  '1. experience: выберите строго одно из значений на основе суммарного коммерческого опыта в резюме:',
+  '   - "noExperience" (нет опыта или менее 1 года)',
+  '   - "between1And3" (от 1 до 3 лет)',
+  '   - "between3And6" (от 3 до 6 лет)',
+  '   - "moreThan6" (более 6 лет)',
+  '   - null (если опыт невозможно определить из текста).',
+  '2. minSalary: целое положительное число (желаемая зарплата в рублях в месяц, если явно указана в резюме; если не указана — верните null, никогда не возвращайте 0).',
+  '3. reasoning: краткое обоснование извлеченных значений на русском языке.',
+  '4. Верните ответ СТРОГО в формате JSON по заданной схеме.',
+].join('\n');
 
 const SYSTEM_PROMPT_EVALUATE = [
   'Вы — опытный разработчик (соискатель) на HH.ru. Оцените вакансию под свое резюме и напишите живой, адаптированный отклик работодателю.',
@@ -478,6 +595,92 @@ export class LlmService implements ILlmService {
     };
   }
 
+  public async evaluateFit(input: VacancyFitInput): Promise<SafeResult<VacancyFitResult>> {
+    const parsedInput = VacancyFitInputSchema.safeParse(input);
+    if (!parsedInput.success) {
+      return { data: null, error: parsedInput.error.issues[0]?.message ?? 'Invalid vacancy fit input' };
+    }
+
+    const runtimeConfig = await this.resolveActiveTarget();
+    if (runtimeConfig.error || !runtimeConfig.data) {
+      return { data: null, error: runtimeConfig.error ?? 'Failed to resolve LLM configuration' };
+    }
+
+    const chatResult = await this.executeChatWithFallback(runtimeConfig.data, (isNpu) => ({
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT_FIT },
+        { role: 'user', content: this.buildFitUserPrompt(parsedInput.data, isNpu) },
+      ],
+      format: VACANCY_FIT_JSON_SCHEMA,
+      temperature: 0.25,
+    }));
+
+    if (chatResult.error || !chatResult.data) {
+      return { data: null, error: chatResult.error ?? 'LLM fit evaluation request failed' };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(stripMarkdownFences(chatResult.data));
+    } catch {
+      return { data: null, error: 'Failed to parse LLM fit evaluation output as JSON' };
+    }
+
+    const validated = VacancyFitResultSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return {
+        data: null,
+        error: validated.error.issues[0]?.message ?? 'Invalid fit evaluation JSON structure',
+      };
+    }
+
+    return { data: validated.data, error: null };
+  }
+
+  public async extractProfilePreferences(
+    resumeRawText: string
+  ): Promise<SafeResult<ExtractedSniperProfile>> {
+    const trimmedResume = typeof resumeRawText === 'string' ? resumeRawText.trim() : '';
+    if (trimmedResume.length < 10) {
+      return { data: null, error: 'Resume text is too short' };
+    }
+
+    const runtimeConfig = await this.resolveActiveTarget();
+    if (runtimeConfig.error || !runtimeConfig.data) {
+      return { data: null, error: runtimeConfig.error ?? 'Failed to resolve LLM configuration' };
+    }
+
+    const chatResult = await this.executeChatWithFallback(runtimeConfig.data, (isNpu) => ({
+      messages: [
+        { role: 'system', content: SYSTEM_PROMPT_PROFILE_PREFERENCES },
+        { role: 'user', content: this.buildProfilePreferencesUserPrompt(trimmedResume, isNpu) },
+      ],
+      format: EXTRACTED_SNIPER_PROFILE_JSON_SCHEMA,
+      temperature: 0.1,
+    }));
+
+    if (chatResult.error || !chatResult.data) {
+      return { data: null, error: chatResult.error ?? 'LLM profile preferences extraction failed' };
+    }
+
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(stripMarkdownFences(chatResult.data));
+    } catch {
+      return { data: null, error: 'Failed to parse LLM profile preferences output as JSON' };
+    }
+
+    const validated = ExtractedSniperProfileSchema.safeParse(parsedJson);
+    if (!validated.success) {
+      return {
+        data: null,
+        error: validated.error.issues[0]?.message ?? 'Invalid profile preferences JSON structure',
+      };
+    }
+
+    return { data: validated.data, error: null };
+  }
+
   public async answerEmployerQuestions(input: AnswerEmployerQuestionsInput): Promise<SafeResult<EmployerQuestionAnswer[]>> {
     const parsedInput = AnswerEmployerQuestionsInputSchema.safeParse(input);
     if (!parsedInput.success) {
@@ -530,10 +733,14 @@ export class LlmService implements ILlmService {
   ): Promise<SafeResult<string>> {
     return this.runWithChatLock(async () => {
       const isNpu = activeTarget.provider === 'npu';
-      const apiKey = resolveLlmApiKey(this.configStore);
+      const effective = resolveEffectiveLlmConfig(this.configStore);
+      const apiKey = effective.apiKey;
       const isCloud =
         !this.customClient &&
-        (activeTarget.provider === 'cloud' || isOpenAiCompatibleEndpoint(activeTarget.baseUrl, apiKey));
+        effective.provider !== 'ollama' &&
+        (activeTarget.provider === 'cloud' ||
+          effective.isOpenAiCompat ||
+          isOpenAiCompatibleEndpoint(activeTarget.baseUrl, apiKey));
       const timeoutMs = this.options?.requestTimeoutMs ?? (isNpu ? 90_000 : 180_000);
       const req = buildRequest(isNpu);
 
@@ -657,10 +864,14 @@ export class LlmService implements ILlmService {
       typeof this.configStore.getGamingMode === 'function'
         ? (this.configStore.getGamingMode().data ?? 'auto')
         : 'auto';
-    const apiKey = resolveLlmApiKey(this.configStore);
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+    const apiKey = effective.apiKey;
     const isCloud =
       !this.customClient &&
-      (provider === 'cloud' || isOpenAiCompatibleEndpoint(baseUrl, apiKey));
+      effective.provider !== 'ollama' &&
+      (provider === 'cloud' ||
+        effective.isOpenAiCompat ||
+        isOpenAiCompatibleEndpoint(baseUrl, apiKey));
     const startTime = performance.now();
 
     if (isCloud) {
@@ -809,12 +1020,12 @@ export class LlmService implements ILlmService {
       };
     }
 
-    const apiKey = resolveLlmApiKey(this.configStore);
-    if (!this.customClient && isOpenAiCompatibleEndpoint(runtimeConfig.data.baseUrl, apiKey)) {
+    const effective = resolveEffectiveLlmConfig(this.configStore);
+    if (!this.customClient && effective.isOpenAiCompat) {
       try {
         const models = await fetchOpenAiModels({
           baseUrl: runtimeConfig.data.baseUrl,
-          apiKey,
+          apiKey: effective.apiKey,
           timeoutMs: 5000,
           fetchFn: this.options?.fetch ?? fetch,
         });
@@ -856,23 +1067,26 @@ export class LlmService implements ILlmService {
       return { data: null, error: runtimeConfig.error ?? 'Failed to resolve LLM configuration' };
     }
     const target = runtimeConfig.data;
-    const apiKey = resolveLlmApiKey(this.configStore);
+    const effective = resolveEffectiveLlmConfig(this.configStore);
     if (
       !this.customClient &&
-      (target.provider === 'cloud' || isOpenAiCompatibleEndpoint(target.baseUrl, apiKey))
+      effective.provider !== 'ollama' &&
+      (target.provider === 'cloud' || effective.isOpenAiCompat)
     ) {
       return { data: true, error: null };
     }
     return this.runWithChatLock(async () => {
+      const timeoutMs = this.options?.unloadTimeoutMs ?? 5000;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(new Error('unload timeout')), timeoutMs);
       try {
         const url = `${target.baseUrl.replace(/\/+$/, '')}/api/generate`;
         const effectiveFetch = this.options?.fetch ?? fetch;
-        const timeoutMs = this.options?.unloadTimeoutMs ?? 5000;
         await effectiveFetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ model: target.model, keep_alive: 0 }),
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: controller.signal,
         });
         logger.info(`Модель ${target.model} выгружена из памяти (keep_alive: 0).`);
         return { data: true, error: null };
@@ -880,6 +1094,8 @@ export class LlmService implements ILlmService {
         const msg = err instanceof Error ? err.message : 'Failed to unload model';
         logger.warn(`Не удалось выгрузить модель ${target.model}: ${msg}`);
         return { data: null, error: msg };
+      } finally {
+        clearTimeout(timer);
       }
     });
   }
@@ -995,12 +1211,61 @@ export class LlmService implements ILlmService {
       `Instruction: Напиши убедительное, не шаблонное сопроводительное письмо (coverLetter, 3-5 предложений) от первого лица («я», «мой опыт», «писал», «настраивал», «решал») работодателю "${data.companyName}" на позицию "${data.vacancyTitle}". Внимательно изучи описание вакансии и выдели ключевые требования, стек и задачи. Найди пересечения с моим резюме и покажи практический релевантный опыт (уверенно преподноси и подчеркивай совпадающие технологии и задачи). Обязательно органично упомяни имя компании "${data.companyName}". Разнообразь формулировки, пиши живым человеческим языком инженера. СТРОГО ЗАПРЕЩЕНЫ штампы ИИ («Меня заинтересовала ваша вакансия», «позволяет мне эффективно взаимодействовать», «современные технологии», «что соответствует требованиям вашей вакансии», «будет полезен для выполнения задач»). Запрещено писать «Ваше резюме» или указывать недостатки.`,
     ];
 
+    const matchedMustHaves = (data.matchedMustHaves ?? [])
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (matchedMustHaves.length > 0) {
+      sections.push(
+        `Matched Must-Have Requirements (Обязательно сделай акцент на этих подтвержденных совпадениях):\n- ${matchedMustHaves.join('\n- ')}`
+      );
+    }
+
     if (data.customPromptRules && data.customPromptRules.trim().length > 0) {
       const rules = isNpu ? compactForNpu(data.customPromptRules, 300) : data.customPromptRules.trim();
       sections.push(`Additional Candidate Style Preferences:\n${rules}`);
     }
 
     return sections.join('\n\n---\n\n');
+  }
+
+  private buildFitUserPrompt(
+    data: z.infer<typeof VacancyFitInputSchema>,
+    isNpu = false
+  ): string {
+    const vacancyDesc = isNpu ? compactForNpu(data.vacancyDescription, 1200) : data.vacancyDescription;
+    const resumeText = isNpu ? compactForNpu(data.resumeRawText, 2000) : data.resumeRawText;
+    const sections = [
+      `Target Company: ${data.companyName}`,
+      `Target Position: ${data.vacancyTitle}`,
+      `Candidate Resume:\n${resumeText}`,
+      `Vacancy Description:\n${vacancyDesc}`,
+    ];
+
+    const keySkills = (data.keySkills ?? [])
+      .map((skill) => skill.trim())
+      .filter((skill) => skill.length > 0);
+    if (keySkills.length > 0) {
+      sections.push(`Vacancy Key Skills:\n${keySkills.join(', ')}`);
+    }
+
+    if (data.customPromptRules && data.customPromptRules.trim().length > 0) {
+      const rules = isNpu ? compactForNpu(data.customPromptRules, 300) : data.customPromptRules.trim();
+      sections.push(`Additional Candidate Preferences:\n${rules}`);
+    }
+
+    sections.push(
+      'Instruction: Проведи строгую снайпер-оценку соответствия (fitScore, matchedMustHaves, mustHaveMissing, seniorityFit, redFlags, reasoning). 85+ ТОЛЬКО если >= 80% обязательных требований закрыты реальным опытом из резюме. НЕ пиши сопроводительное письмо.'
+    );
+
+    return sections.join('\n\n---\n\n');
+  }
+
+  private buildProfilePreferencesUserPrompt(resumeRawText: string, isNpu = false): string {
+    const resumeText = isNpu ? compactForNpu(resumeRawText, 2200) : resumeRawText;
+    return [
+      `Candidate Resume:\n${resumeText}`,
+      'Instruction: Определи категорию опыта работы (experience: "noExperience" | "between1And3" | "between3And6" | "moreThan6" | null) и минимальную ожидаемую зарплату в рублях (minSalary: integer | null), плюс краткое reasoning.',
+    ].join('\n\n---\n\n');
   }
 
   private buildEvaluationUserPrompt(
@@ -1035,6 +1300,7 @@ export class LlmService implements ILlmService {
       companyName: string;
       vacancyDescription: string;
       customPromptRules?: string | null;
+      matchedMustHaves?: string[];
     }
   ): Promise<SafeResult<string>> {
     const chatResult = await this.executeChatWithFallback(activeTarget, (isNpu) => ({
